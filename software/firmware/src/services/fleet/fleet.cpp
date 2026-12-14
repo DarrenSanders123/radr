@@ -1,3 +1,4 @@
+#include "FleetServers.h"
 #include "fleet.h"
 
 #if defined(FLEET_SERVER) && defined(FLEET_KEY)
@@ -388,9 +389,13 @@ void checkinTask(void *) {
     int status = 0;
     String response;
     String error;
-    if (!postJson(String(FLEET_SERVER) + "/api/fleet/v1/checkin", body, status,
-                  response, error) ||
-        status != 200) {
+    const bool answered = fleetServers::withFailover([&](const char *server) {
+        error = "";
+        return postJson(String(server) + "/api/fleet/v1/checkin", body, status,
+                        response, error) &&
+               status == 200;
+    });
+    if (!answered) {
         checkinResult.error = status != 0 ? "HTTP " + String(status) : error;
     } else {
         JsonDocument reply;

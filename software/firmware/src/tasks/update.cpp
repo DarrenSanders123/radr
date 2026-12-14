@@ -9,6 +9,7 @@
 #include <esp_heap_caps.h>
 
 #include "FirmwareUpdateRuntime.h"
+#include "FleetServers.h"
 #include "constants/Version.h"
 #include "services/ble_lifecycle.h"
 #include "state/remote.h"
@@ -41,7 +42,6 @@
 
 // Fleet builds take their updates from the builder's own server.
 #ifdef FLEET_SERVER
-#define RADR_UPDATE_SERVER FLEET_SERVER
 #define RADR_UNREACHABLE_TEXT "Could not reach your dashboard."
 #else
 #define RADR_UPDATE_SERVER RAD_SERVER
@@ -106,6 +106,17 @@ firmware::SignedRelease fleetRelease(const firmware::Decision &decision) {
     return release;
 }
 #endif
+
+bool checkForUpdate(const firmware::DeviceReport &report,
+                    firmware::Decision &decision, String &error) {
+#ifdef FLEET_SERVER
+    return fleetServers::withFailover([&](const char *server) {
+        return firmware::postCheck(server, report, decision, error);
+    });
+#else
+    return firmware::postCheck(RAD_SERVER, report, decision, error);
+#endif
+}
 
 std::string stableDeviceId() {
     char identifier[17] = {};
@@ -245,7 +256,7 @@ bool isUpdateAvailable() {
     firmware::Decision decision;
     String error;
     const auto report = makeDeviceReport();
-    if (!firmware::postCheck(RADR_UPDATE_SERVER, report, decision, error)) {
+    if (!checkForUpdate(report, decision, error)) {
         ESP_LOGE(UPDATE_TAG, "Firmware resolver failed: %s", error.c_str());
         updateFailureReason = RADR_UNREACHABLE_TEXT;
         return false;
@@ -387,7 +398,7 @@ bool fleetInstallUpdateImpl(String &detail) {
     firmware::Decision decision;
     String error;
     const auto report = makeDeviceReport();
-    if (!firmware::postCheck(RADR_UPDATE_SERVER, report, decision, error)) {
+    if (!checkForUpdate(report, decision, error)) {
         detail = "check-failed: " + error;
         return false;
     }
