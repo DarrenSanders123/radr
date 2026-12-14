@@ -1,0 +1,11 @@
+{
+  "name": "QRCode",
+  "version": "0.0.1",
+  "description": "ricmoo/QRCode 0.0.1 with bounds checks (see README.md)",
+  "keywords": "qrcode",
+  "license": "MIT",
+  "authors": [{ "name": "Richard Moore" }],
+  "repository": { "type": "git", "url": "https://github.com/ricmoo/QRCode.git" },
+  "frameworks": "*",
+  "platforms": "*"
+}

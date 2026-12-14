@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 CONTROL_PLANE = "https://dashboard.researchanddesire.com"
+STAGING_UPLOAD_BASE_URL = "https://staging.researchanddesire.com"
 PROJECT_REFS = {
     "main": "acjajruwevyyatztbkdf",
     "staging": "meuaxbjzqrszxdvmacug",
@@ -167,7 +168,18 @@ def runtime_image_sha256(application: Artifact) -> str:
     return expected.hex()
 
 
-def create_provenance(args: argparse.Namespace, version: str, manifest: Artifact, application: Artifact, path: Path, order: int) -> tuple[Artifact, str]:
+def provenance_claims(
+    args: argparse.Namespace,
+    version: str,
+    manifest: Artifact,
+    application: Artifact,
+    filesystem: Artifact | None,
+) -> dict[str, Any]:
+    """Return the claims a release's provenance signs.
+
+    Devices install an image only when these claims cover it, so a release
+    with a filesystem image also signs that image's hash and size.
+    """
     claims = {
         "schema": "rad.firmware.provenance.v1", "issuer": "research-and-desire",
         "track": args.track, "deviceType": args.device_type,
@@ -177,6 +189,22 @@ def create_provenance(args: argparse.Namespace, version: str, manifest: Artifact
         "applicationSizeBytes": application.size_bytes,
         "issuedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
+    if filesystem is not None:
+        claims["filesystemSha256"] = filesystem.sha256
+        claims["filesystemSizeBytes"] = filesystem.size_bytes
+    return claims
+
+
+def create_provenance(
+    args: argparse.Namespace,
+    version: str,
+    manifest: Artifact,
+    application: Artifact,
+    filesystem: Artifact | None,
+    path: Path,
+    order: int,
+) -> tuple[Artifact, str]:
+    claims = provenance_claims(args, version, manifest, application, filesystem)
     token = sign_provenance(args.track, claims)
     path.write_bytes(json_bytes({"provenance": token}))
     return Artifact("provenance", path, order, False), token
@@ -234,6 +262,9 @@ def validation_payload(release_id: str, layer: str, status: str, args: argparse.
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     workflow_url = f"https://github.com/{repository}/actions/runs/{run_id}"
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if attempt.isdecimal():
+        workflow_url += f"/attempts/{attempt}"
     payload: dict[str, Any] = {
         "releaseId": release_id,
         "layer": layer,
@@ -243,7 +274,14 @@ def validation_payload(release_id: str, layer: str, status: str, args: argparse.
         "runner": os.environ.get("RUNNER_NAME", "github-actions"),
     }
     if repository and run_id:
-        payload["workflowRunUrl"] = workflow_url
+        links = json.loads(os.environ.get("FIRMWARE_VALIDATION_LOG_LINKS") or "{}")
+        payload["workflowRunUrl"] = links.get(layer, workflow_url)
+        if layer == "build":
+            merged_pr = os.environ.get("FIRMWARE_MERGED_PR", "")
+            payload["summary"] = {
+                "event": os.environ.get("GITHUB_EVENT_NAME"),
+                "mergedPr": int(merged_pr) if merged_pr.isdecimal() else None,
+            }
     return payload
 
 
@@ -256,22 +294,15 @@ def complete_release_artifacts(
     return [*payload_artifacts, manifest, provenance]
 
 
-def requires_legacy_production_envelope(
-    track: str, error: ControlPlaneHttpError
-) -> bool:
-    """Recognize only the deployed production API's missing provenance role."""
-    if track != "main" or error.status != 400:
-        return False
-    try:
-        issues = json.loads(error.detail).get("issues", [])
-    except (AttributeError, json.JSONDecodeError):
-        return False
-    return any(
-        issue.get("code") == "invalid_value"
-        and issue.get("path", [])[-1:] == ["role"]
-        and "provenance" not in issue.get("values", [])
-        for issue in issues
-    )
+def control_plane_urls(track: str) -> tuple[str, str]:
+    """Return the release and upload hosts for a track.
+
+    Both are fixed: the publish token is never sent to a host taken from the
+    job environment. Staging artifacts are uploaded through the staging
+    dashboard, which owns the staging Storage project.
+    """
+    upload_base_url = STAGING_UPLOAD_BASE_URL if track == "staging" else CONTROL_PLANE
+    return CONTROL_PLANE, upload_base_url
 
 
 def publish(args: argparse.Namespace) -> str:
@@ -294,8 +325,13 @@ def publish(args: argparse.Namespace) -> str:
         (artifact for artifact in args.artifact if artifact.installable),
         key=lambda artifact: artifact.install_order,
     )
-    if not any(artifact.role == "application" for artifact in installable):
-        raise RuntimeError("an installable application artifact is required")
+    installable_roles = [artifact.role for artifact in installable]
+    if installable_roles.count("application") != 1:
+        raise RuntimeError("exactly one installable application artifact is required")
+    if installable_roles.count("filesystem") > 1:
+        raise RuntimeError("at most one installable filesystem artifact is allowed")
+    if any(role not in {"application", "filesystem"} for role in installable_roles):
+        raise RuntimeError("only application and filesystem artifacts may be installable")
     if len({artifact.filename for artifact in args.artifact}) != len(args.artifact):
         raise RuntimeError("artifact filenames must be unique")
     if len({artifact.install_order for artifact in args.artifact}) != len(args.artifact):
@@ -348,8 +384,9 @@ def publish(args: argparse.Namespace) -> str:
     manifest_artifact = Artifact("manifest", manifest_path, generated_order + 1, False)
     release_artifact = Artifact("release", release_path, generated_order + 2, False)
     application = next(item for item in installable if item.role == "application")
+    filesystem = next((item for item in installable if item.role == "filesystem"), None)
     provenance_artifact, provenance_token = create_provenance(
-        args, version, manifest_artifact, application,
+        args, version, manifest_artifact, application, filesystem,
         generated_dir / "provenance.json", generated_order + 3,
     )
     generated = [manifest_artifact, release_artifact, provenance_artifact]
@@ -377,33 +414,12 @@ def publish(args: argparse.Namespace) -> str:
             for artifact in all_artifacts
         ],
     }
-    base_url = os.environ.get("FIRMWARE_CONTROL_PLANE_BASE_URL", CONTROL_PLANE).rstrip("/")
-    upload_base_url = os.environ.get(
-        "FIRMWARE_UPLOAD_BASE_URL",
-        "https://staging.researchanddesire.com" if args.track == "staging" else base_url,
-    ).rstrip("/")
-    legacy_production_envelope = False
-    try:
-        signed = request_json(
-            f"{upload_base_url}/api/internal/firmware/v1/uploads", token, upload_request
-        )
-    except ControlPlaneHttpError as error:
-        if not requires_legacy_production_envelope(args.track, error):
-            raise
-        legacy_production_envelope = True
-        print(
-            "Production control plane has no provenance artifact role; "
-            "retrying with its legacy release envelope.",
-            file=sys.stderr,
-        )
-        upload_request["artifacts"] = [
-            artifact
-            for artifact in upload_request["artifacts"]
-            if artifact["role"] != "provenance"
-        ]
-        signed = request_json(
-            f"{upload_base_url}/api/internal/firmware/v1/uploads", token, upload_request
-        )
+    base_url, upload_base_url = control_plane_urls(args.track)
+    # Every release carries its signed provenance: remotes refuse an update
+    # without it, so a control plane that will not take it fails the job.
+    signed = request_json(
+        f"{upload_base_url}/api/internal/firmware/v1/uploads", token, upload_request
+    )
     by_name = {artifact.filename: artifact for artifact in all_artifacts}
     for upload in signed["uploads"]:
         artifact = by_name[upload["filename"]]
@@ -412,11 +428,6 @@ def publish(args: argparse.Namespace) -> str:
         verify_public_object(upload["publicUrl"], artifact.sha256, artifact.size_bytes)
 
     uploads_by_name = {upload["filename"]: upload for upload in signed["uploads"]}
-    published_release_artifacts = [
-        artifact
-        for artifact in release_artifacts
-        if not legacy_production_envelope or artifact.role != "provenance"
-    ]
     release_request = {
         "track": args.track,
         "deviceType": args.device_type,
@@ -437,11 +448,9 @@ def publish(args: argparse.Namespace) -> str:
                 "required": artifact.installable,
                 "installOrder": artifact.install_order,
             }
-            for artifact in published_release_artifacts
+            for artifact in release_artifacts
         ],
     }
-    if legacy_production_envelope:
-        release_request.pop("provenance")
     published = request_json(f"{base_url}/api/internal/firmware/v1/releases", token, release_request)
     release_id = published["releaseId"]
     try:

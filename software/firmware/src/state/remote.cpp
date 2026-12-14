@@ -46,6 +46,14 @@ void initStateMachine()
     }
 }
 
+bool isAtIdleScreen() {
+    using namespace sml;
+    // After boot the RADR rests on the device list; the main menu is the
+    // other idle screen. Both draw loops report health progress.
+    return stateMachine != nullptr &&
+           (stateMachine->is("main_menu"_s) || stateMachine->is("device_list"_s));
+}
+
 void fireStateMachineDoneEvent() {
     if (stateMachine) {
         stateMachine->process_event(done{});
@@ -58,6 +66,30 @@ static void postTaskFailedEvent(void *, uint32_t) {
     if (stateMachine) {
         stateMachine->process_event(task_failed_event{});
     }
+}
+
+// Deferred like task_failed_event: device selection runs inside a
+// transition action.
+static void postConnectedErrorEvent(void *, uint32_t) {
+    if (stateMachine) {
+        stateMachine->process_event(connected_error_event{});
+    }
+}
+
+void fireStateMachineConnectedErrorEvent() {
+    xTimerPendFunctionCall(postConnectedErrorEvent, nullptr, 0, pdMS_TO_TICKS(10));
+}
+
+// Deferred for the same reason: fired from the control screen's on_entry
+// action when there is no device to draw.
+static void postNoDeviceEvent(void *, uint32_t) {
+    if (stateMachine) {
+        stateMachine->process_event(disconnected_event{});
+    }
+}
+
+void fireStateMachineNoDeviceEvent() {
+    xTimerPendFunctionCall(postNoDeviceEvent, nullptr, 0, pdMS_TO_TICKS(10));
 }
 
 void fireStateMachineTaskFailedEvent() {
@@ -86,4 +118,15 @@ void fireStateMachineOssmLinkLostEvent() {
     if (stateMachine) {
         stateMachine->process_event(disconnected_event{});
     }
+}
+
+// Deferred: the peripheral's code request arrives on NimBLE's host task.
+static void postPasskeyRequestedEvent(void *, uint32_t) {
+    if (stateMachine) {
+        stateMachine->process_event(passkey_requested_event{});
+    }
+}
+
+void fireStateMachinePasskeyRequestedEvent() {
+    xTimerPendFunctionCall(postPasskeyRequestedEvent, nullptr, 0, pdMS_TO_TICKS(10));
 }

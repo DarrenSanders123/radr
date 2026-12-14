@@ -18,6 +18,7 @@ struct SettingPercents
     float stroke = 50;
     float sensation = 50;
     float depth = 10; // default to 10% depth
+    float force = 100; // force limit; 100 is no limit (needs an OSSM HAT)
     StrokePatterns pattern = StrokePatterns::SimpleStroke;
 };
 

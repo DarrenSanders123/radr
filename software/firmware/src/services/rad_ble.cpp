@@ -14,18 +14,34 @@
 #include "leds.h"
 #include "memory.h"
 #include "battery.h"
+#include "bleControl.h"
+#include "blePairing.h"
 #include "buzzer.h"
 #include "coms.h"
+#include "directOtaPolicy.h"
 #include "vibrator.h"
 #include "pages/menus.h"
 #include "state/events.hpp"
 #include "state/remote.h"
+#include "utils/psramTask.h"
 
 #ifndef FIRMWARE_BUILD_SHA
 #define FIRMWARE_BUILD_SHA "unknown"
 #endif
 
+// A build without a track is treated as a release build (see directOtaPolicy.h).
+#ifndef FIRMWARE_TRACK
+#define FIRMWARE_TRACK ""
+#endif
+
 namespace {
+
+// Release builds update only over Wi-Fi from the dashboard, so the direct OTA
+// characteristics are not even created there.
+constexpr radble::ChannelMask DIRECT_OTA_CHANNELS =
+    directOta::offeredOnTrack(FIRMWARE_TRACK)
+        ? (radble::CHANNEL_APPLICATION_OTA | radble::CHANNEL_FILESYSTEM_OTA)
+        : 0;
 
 constexpr uint16_t R = radble::RESOURCE_READABLE |
                        radble::RESOURCE_AVAILABLE;
@@ -183,8 +199,7 @@ void selectRadrMenuSurface() {
 bool selectOssmMenuItem(MenuItemE item) {
     if (device == nullptr || !device->isConnected) return false;
     activeTab = 0;
-    activeMenu = &ossmMenu;
-    activeMenuCount = numOssmMenu;
+    selectOssmMenu();
     currentOption = 0;
     return selectActiveMenuItem(item);
 }
@@ -207,7 +222,9 @@ bool returnToMainMenu() {
             state == "ossm_update_available" ||
             state == "ossm_update_updating" ||
             state == "ossm_update_none" || state == "ossm_update_failed" ||
-            state == "ossm_update_wifi" || state == "update.uptodate" ||
+            state == "ossm_update_wifi" || state == "ossm_wifi_on_ossm" ||
+            state == "ossm_link_pair" || state == "ossm_link_connecting" ||
+            state == "ossm_link_checking" || state == "update.uptodate" ||
             state == "update.failed" ||
             state == "wmConfig" || state == "update.wifi") {
             accepted = stateMachine->process_event(left_button_pressed{});
@@ -259,7 +276,7 @@ radble::Result requestTarget(const String& path, JsonObjectConst args) {
             return radble::Result::failure("invalid_value",
                                            "A device-list index is required");
         const int index = args["index"].as<int>();
-        if (index < 0 || index >= static_cast<int>(getDiscoveredDevices().size()))
+        if (index < 0 || index >= static_cast<int>(getDiscoveredDeviceCount()))
             return radble::Result::failure("invalid_value",
                                            "Device-list index is out of range");
         currentOption = index;
@@ -354,9 +371,15 @@ radble::Result requestTarget(const String& path, JsonObjectConst args) {
     bool settingsItem = false;
     bool ossmItem = false;
     if (path == "state.wifiSetup") {
-        item = MenuItemE::WIFI_SETTINGS;
-        settingsItem = true;
+        // The Wi-Fi setup portal opens only on the remote's own button; the
+        // state machine refuses it here too (pressedByHand).
+        return radble::Result::failure(
+            "guard_rejected", "Open WiFi Settings with the remote's buttons");
     } else if (path == "state.localUpdate") {
+        // Offline, Update Device opens the Wi-Fi setup portal first.
+        if (WiFi.status() != WL_CONNECTED)
+            return radble::Result::failure(
+                "network_failed", "Wi-Fi is disconnected");
         item = MenuItemE::UPDATE;
         settingsItem = true;
     } else if (path == "state.restart") {
@@ -404,12 +427,9 @@ radble::Result requestTarget(const String& path, JsonObjectConst args) {
     return targetResult(path, selectActiveMenuItem(item));
 }
 
-void requestNetworkOtaTask(void*) {
-    vTaskDelay(pdMS_TO_TICKS(500));
-    if (stateMachine == nullptr) {
-        vTaskDelete(nullptr);
-        return;
-    }
+// vTaskDelete(nullptr) never returns, so the String lives in here.
+void openUpdateMenu() {
+    if (stateMachine == nullptr) return;
     String state = stateName();
     if (state == "main_menu") {
         selectRadrMenuSurface();
@@ -420,6 +440,11 @@ void requestNetworkOtaTask(void*) {
     if (state == "settings_menu") {
         selectActiveMenuItem(MenuItemE::UPDATE);
     }
+}
+
+void requestNetworkOtaTask(void*) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    openUpdateMenu();
     vTaskDelete(nullptr);
 }
 
@@ -449,8 +474,7 @@ bool emitButton(const String& path, const String& event) {
         if (stateName() == "main_menu") {
             if (device == nullptr || !device->isConnected) return false;
             activeTab = 0;
-            activeMenu = &ossmMenu;
-            activeMenuCount = numOssmMenu;
+            selectOssmMenu();
             currentOption = 0;
             return true;
         }
@@ -485,10 +509,35 @@ bool emitButton(const String& path, const String& event) {
     return false;
 }
 
+// A raise of speed, stroke, depth or a dial an app asks for goes through in
+// small steps only (services/bleControl.h). Lowering is never held back.
+radble::Result limitedValueResult(int value, int requested, bool limited) {
+    if (!limited) return radble::Result::success("{\"value\":" + String(value) + "}");
+    return radble::Result::success("{\"value\":" + String(value) +
+                                   ",\"requested\":" + String(requested) +
+                                   ",\"limited\":true}");
+}
+
+bool raiseControlFor(const String& name, BleRaiseControl& control) {
+    if (name == "speed") control = BleRaiseControl::Speed;
+    else if (name == "stroke") control = BleRaiseControl::Stroke;
+    else if (name == "depth") control = BleRaiseControl::Depth;
+    else return false;
+    return true;
+}
+
 radble::Result handleCommand(JsonObjectConst request, void*) {
     const String operation = request["op"] | "";
     const String path = request["path"] | "";
     const JsonObjectConst args = request["args"].as<JsonObjectConst>();
+
+    // Holding the lease is not enough: a person allows Bluetooth control on
+    // the RADR first. Only reads go through without that. authorizeBleAccess
+    // has already asked; this repeats it for this handler's own operations.
+    const BleConsentAnswer consent =
+        checkBleControlConsent(operation.c_str(), request["lease"] | 0U);
+    if (!consent.allowed)
+        return radble::Result::failure(consent.code, consent.message);
 
     if (operation == "ota.start" && String(args["transport"] | "") == "wifi") {
         if (WiFi.status() != WL_CONNECTED)
@@ -501,8 +550,8 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
             return radble::Result::failure(
                 "invalid_state", "Open the RADR main or settings menu first");
         NimBLEDevice::getScan()->stop();
-        if (xTaskCreate(requestNetworkOtaTask, "rad-net-ota", 2048, nullptr, 1,
-                        nullptr) != pdPASS)
+        if (createInternalTask(requestNetworkOtaTask, "rad-net-ota", 2048,
+                               nullptr, 1, nullptr, tskNO_AFFINITY) != pdPASS)
             return radble::Result::failure("busy", "Could not schedule network OTA");
         // The RADR shuts BLE down for the network OTA and restarts afterwards.
         return radble::Result::success(
@@ -553,17 +602,20 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
         else if (path == "setting.sleepTimeoutMs")
             document["value"] = SLEEP_TIMEOUT;
         else if (path == "device.firmwareProvenance") {
+            // A summary: the dashboard finds the signed record by its key
+            // and provenance id. The token itself is sent only to the
+            // dashboard, with the update check, never over Bluetooth.
             const auto snapshot = firmware::provenance::runningSnapshot(
                 FIRMWARE_TRACK, "radr", VERSION, FIRMWARE_BUILD_SHA);
             document["origin"] = snapshot.origin;
             document["keyId"] = snapshot.keyId;
             document["provenanceId"] = snapshot.provenanceId;
             document["imageSha256"] = snapshot.imageSha256;
-            document["compactJws"] = snapshot.token;
+            document["compactJws"] = "";
         }
         else if (path == "connectivity.bleScan") {
             document["scanning"] = NimBLEDevice::getScan()->isScanning();
-            document["discovered"] = getDiscoveredDevices().size();
+            document["discovered"] = getDiscoveredDeviceCount();
         } else if (path == "connectivity.wifi") {
             document["connected"] = WiFi.status() == WL_CONNECTED;
             document["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
@@ -645,7 +697,7 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
             else if (path == "event.disconnected")
                 accepted = stateMachine->process_event(disconnected_event{});
             else if (path == "event.devicesFound") {
-                if (getDiscoveredDevices().empty())
+                if (getDiscoveredDeviceCount() == 0)
                     return radble::Result::failure(
                         "invalid_state", "The current scan has no devices");
                 accepted = stateMachine->process_event(devices_found_event{});
@@ -700,11 +752,24 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
         if (requested < 0 || requested > 100)
             return radble::Result::failure("invalid_value",
                                            "Encoder value must be 0..100");
-        const int value = requested;
         const String state = stateName();
         const bool controlsActive =
             state == "device_draw_control" ||
             state == "simple_penetration_control";
+        // Dials that drive the device: the left one is speed whenever a
+        // device is connected (the left-encoder monitor forwards it in the
+        // device's menus too), the right one on the control screens.
+        const bool connected = device != nullptr && device->isConnected;
+        const bool drivesDevice =
+            path == "encoder.left" ? connected : connected && controlsActive;
+        bool limited = false;
+        const int value =
+            drivesDevice
+                ? limitBleRaise(path == "encoder.left"
+                                    ? BleRaiseControl::Speed
+                                    : BleRaiseControl::RightDial,
+                                current, requested, limited)
+                : requested;
         if (path == "encoder.left") {
             leftEncoder.setEncoderValue(value);
             if (controlsActive && device != nullptr)
@@ -715,7 +780,7 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
                 device->onRightEncoderChange(value);
         }
         Serial.printf("[RAD BLE][RADR] %s=%d\n", path.c_str(), value);
-        return radble::Result::success("{\"value\":" + String(value) + "}");
+        return limitedValueResult(value, requested, limited);
     }
 
     if (operation == "setting.write" &&
@@ -737,10 +802,20 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
             return radble::Result::failure(
                 "invalid_state", "OSSM controls are not active");
         const String name = path.substring(strlen("peripheral.ossm."));
-        if (!device->writeControlSetting(name, value))
+        BleRaiseControl control;
+        bool limited = false;
+        int applied = value;
+        if (raiseControlFor(name, control)) {
+            float current = 0;
+            // Unknown current value: count from zero, the safe side.
+            if (!device->readControlSetting(name, current)) current = 0;
+            applied = limitBleRaise(control, static_cast<int>(current), value,
+                                    limited);
+        }
+        if (!device->writeControlSetting(name, applied))
             return radble::Result::failure(
                 "hardware_fault", "The peripheral rejected the setting");
-        return radble::Result::success("{\"value\":" + String(value) + "}");
+        return limitedValueResult(applied, value, limited);
     }
 
     if (operation == "target.set" &&
@@ -756,10 +831,10 @@ radble::Result handleCommand(JsonObjectConst request, void*) {
         const auto target = path == "state.restart"
                                 ? DeferredLocalTarget::Restart
                                 : DeferredLocalTarget::Sleep;
-        if (xTaskCreate(requestLocalPowerTargetTask, "rad-power", 2048,
-                        reinterpret_cast<void*>(
-                            static_cast<uintptr_t>(target)),
-                        1, nullptr) != pdPASS)
+        if (createInternalTask(requestLocalPowerTargetTask, "rad-power", 2048,
+                               reinterpret_cast<void*>(
+                                   static_cast<uintptr_t>(target)),
+                               1, nullptr, tskNO_AFFINITY) != pdPASS)
             return radble::Result::failure("busy",
                                            "Could not schedule power control");
         return radble::Result::success(R"({"requested":true})");
@@ -937,7 +1012,7 @@ String snapshot(radble::Surface surface, void*) {
             document["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
             document["ip"] = WiFi.localIP().toString();
             document["scanning"] = NimBLEDevice::getScan()->isScanning();
-            document["discovered"] = getDiscoveredDevices().size();
+            document["discovered"] = getDiscoveredDeviceCount();
             document["deviceConnected"] = device != nullptr && device->isConnected;
             document["centralConnections"] =
                 NimBLEDevice::getConnectedClients().size();
@@ -991,6 +1066,18 @@ radble::Result prepareOta(bool starting, const char* component, void*) {
                 "storage_failed", "Could not remount the filesystem");
         return radble::Result::success();
     }
+    // The library refuses without the channel; this keeps a release build
+    // closed even if the channel list above is ever changed by mistake.
+    if (!directOta::transferAllowed(FIRMWARE_TRACK, component))
+        return radble::Result::failure(
+            "ota_unavailable", "Direct OTA is unavailable on this build");
+    // Direct OTA and system.restart reach the RADR here, not through
+    // handleCommand; the library has checked the lease, the RADR checks
+    // that a person allowed it.
+    if (!bleControlApproved())
+        return radble::Result::failure(
+            "consent_required",
+            "Allow Bluetooth control on the RADR before this operation");
     if (device != nullptr && device->isConnected)
         return radble::Result::failure(
             "invalid_state", "Disconnect the controlled device before direct OTA");
@@ -1007,11 +1094,24 @@ radble::Result prepareOta(bool starting, const char* component, void*) {
 }
 
 void releaseDiagnosticOutputs(void*) {
+    // The lease ended (released, expired, or its app disconnected).
+    onBleControlLeaseEnded();
     stopVibrator();
     stopBuzzer();
     releaseAllIndividualLeds();
     setLed(LEDColors::idle, 50, 250);
     restoreScreenBrightness();
+}
+
+// Runs before every operation that needs the control lease, including the
+// library's own Wi-Fi, device name, restart and direct OTA operations, which
+// never reach handleCommand. Same consent as handleCommand.
+radble::Result authorizeBleAccess(const radble::AccessRequest& request, void*) {
+    const BleConsentAnswer consent =
+        checkBleControlConsent(request.operation, request.lease);
+    if (!consent.allowed)
+        return radble::Result::failure(consent.code, consent.message);
+    return radble::Result::success();
 }
 
 radble::Result prepareStream(const char* path, uint16_t rateHz, void*) {
@@ -1059,9 +1159,7 @@ bool initRadBle(NimBLEServer* server) {
                     radble::CHANNEL_POWER | radble::CHANNEL_CONNECTIVITY |
                     radble::CHANNEL_INDICATOR | radble::CHANNEL_HAPTIC |
                     radble::CHANNEL_AUDIO | radble::CHANNEL_DISPLAY |
-                    radble::CHANNEL_BATTERY |
-                    radble::CHANNEL_APPLICATION_OTA |
-                    radble::CHANNEL_FILESYSTEM_OTA,
+                    radble::CHANNEL_BATTERY | DIRECT_OTA_CHANNELS,
         .resources = RESOURCES,
         .resourceCount = sizeof(RESOURCES) / sizeof(RESOURCES[0]),
         .callbacks = {
@@ -1071,8 +1169,25 @@ bool initRadBle(NimBLEServer* server) {
             .otaSafetyHandler = prepareOta,
             .leaseReleaseHandler = releaseDiagnosticOutputs,
             .streamSafetyHandler = prepareStream,
+            .readSnapshotHandler = nullptr,
+            .otaVerifyHandler = nullptr,
+            .authorizeHandler = authorizeBleAccess,
         },
         .context = nullptr,
+        .taskStackBytes = 0,
+        // Only development builds offer direct OTA (directOtaPolicy.h); a
+        // release build that ever does takes only its own track's releases.
+        .otaVerification = {.hardwareVariant = "default",
+                            .track = directOta::verificationTrack(FIRMWARE_TRACK)},
+        .queueDepth = 0,
+        // Open unless the build asks for pairing (services/blePairing.h):
+        // then only phones and computers paired on Settings > Bluetooth
+        // Pairing use the RADR over Bluetooth.
+        .security = RADR_BLE_PAIRING ? radble::Security::Paired
+                                     : radble::Security::Open,
+        .pairing = {.showPasskey = onBlePasskeyShown,
+                    .pairingFinished = onBlePairingFinished,
+                    .windowChanged = onBlePairingWindowChanged},
     };
     return radBleServer.begin(server, config);
 }

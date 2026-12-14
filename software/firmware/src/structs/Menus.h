@@ -10,6 +10,7 @@
 #include "components/Icons.h"
 #include "constants/Colors.h"
 #include "constants/Strings.h"
+#include "services/blePairing.h"
 // numeric enum for every menu item ever.
 enum MenuItemE {
     DEVICE_SEARCH,
@@ -32,6 +33,9 @@ enum MenuItemE {
     OSSM_SETTINGS_MAIN_MENU,
     OSSM_SETTING_FIELD,
     OSSM_SETTINGS_INFO,
+    OSSM_WARM_UP,
+    BLE_PAIRING,
+    BLE_FORGET,
     DASHBOARD  // fleet builds: status of this remote on the builder's dashboard
 };
 
@@ -67,6 +71,10 @@ inline std::vector<MenuItem> settingsMenu = {
 #ifdef FLEET_SERVER
     {MenuItemE::DASHBOARD, "Dashboard", bitmap_link},
 #endif
+#if RADR_BLE_PAIRING
+    {MenuItemE::BLE_PAIRING, BLE_PAIRING_NAME, bitmap_ble_connect},
+    {MenuItemE::BLE_FORGET, BLE_FORGET_NAME, bitmap_ble_off},
+#endif
     // {MenuItemE::PAIRING, PAIRING_NAME, bitmap_link},
     {MenuItemE::UPDATE, UPDATE_NAME, bitmap_update},
     {MenuItemE::RESTART, RESTART_NAME, bitmap_restart},
@@ -91,6 +99,20 @@ inline std::vector<MenuItem> ossmMenu = {
     {MenuItemE::OSSM_RESTART, "Restart OSSM", bitmap_restart},
 };
 
-inline const int numOssmMenu = ossmMenu.size();
+// The same menu for an OSSM with an OSSM HAT: Warm Up Mode follows Stroke
+// Engine. selectOssmMenu() (pages/menus.h) picks between the two.
+
+inline std::vector<MenuItem> ossmHatMenu = [] {
+    std::vector<MenuItem> items;
+    items.reserve(ossmMenu.size() + 1);
+    for (const MenuItem &item : ossmMenu) {
+        items.push_back(item);
+        if (item.id == MenuItemE::OSSM_STROKE_ENGINE) {
+            items.push_back({MenuItemE::OSSM_WARM_UP, "Warm Up Mode",
+                             researchAndDesireWind01});
+        }
+    }
+    return items;
+}();
 
 #endif

@@ -5,6 +5,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include <atomic>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +32,8 @@ class OssmRadBle {
     // firmware without RAD BLE replies.
     void attach(NimBLERemoteCharacteristic *command,
                 NimBLERemoteCharacteristic *response);
-    // Called when the device is deleted; later requests fail fast.
+    // Called when the device is destroyed (before NimBLE can free the
+    // characteristics); later requests fail fast and attach() is ignored.
     void detach();
 
     bool isAvailable() const;
@@ -39,9 +41,19 @@ class OssmRadBle {
     // Response characteristic indication callback (BLE host task).
     void onIndication(const uint8_t *data, size_t length);
 
-    ossm_rad_ble::Reply request(const char *op, const char *path,
-                                const std::string &argsJson = "",
-                                uint32_t lease = 0);
+    ossm_rad_ble::Reply request(
+        const char *op, const char *path, const std::string &argsJson = "",
+        uint32_t lease = 0,
+        uint32_t timeoutMs = ossm_rad_ble::kRequestTimeoutMs);
+
+    // Reads the OSSM's state name ("menu.idle") with a state.read and
+    // remembers it for lastStateName(). False when the OSSM did not answer
+    // within `timeoutMs` or sent no state.
+    bool readStateName(std::string &state,
+                       uint32_t timeoutMs = ossm_rad_ble::kRequestTimeoutMs);
+    // The state name last read from the OSSM and how long ago that was.
+    // False when none was read on this connection.
+    bool lastStateName(std::string &state, uint32_t &ageMs);
 
     bool readSetting(const char *path, ossm_rad_ble::SettingRead &out,
                      ossm_rad_ble::Reply &failure);
@@ -54,10 +66,25 @@ class OssmRadBle {
         const std::vector<std::pair<const char *, float>> &writes,
         ossm_rad_ble::Reply &failure);
 
+    // Mode the RADR last asked the OSSM for ("strokeEngine",
+    // "simplePenetration", "streaming"; empty after a menu, restart, update
+    // or pairing request). Read by the mode follower (ossm_mode_follow_logic.h).
+    void setWantedMode(const char *mode);
+    std::string wantedMode();
+
+    // Writes a legacy text command ("go:strokeEngine") to the command
+    // characteristic. False once the device is deleted.
+    bool sendCommand(const std::string &text);
+
+    // At most one mode follower runs per connection.
+    bool tryStartFollow();
+    void endFollow();
+
   private:
     SemaphoreHandle_t requestMutex = nullptr;
     SemaphoreHandle_t replySemaphore = nullptr;
-    SemaphoreHandle_t stateMutex = nullptr;  // guards pendingId/pendingReply
+    // Guards pendingId, pendingReply, wanted and lastState.
+    SemaphoreHandle_t stateMutex = nullptr;
 
     NimBLERemoteCharacteristic *commandCharacteristic = nullptr;
     NimBLERemoteCharacteristic *responseCharacteristic = nullptr;
@@ -66,4 +93,9 @@ class OssmRadBle {
     uint32_t nextId = 0;
     uint32_t pendingId = 0;
     ossm_rad_ble::Reply pendingReply;
+
+    std::string wanted;               // guarded by stateMutex
+    std::string lastState;            // guarded by stateMutex
+    uint32_t lastStateAtMs = 0;       // millis() of the read; with lastState
+    std::atomic<bool> following{false};
 };

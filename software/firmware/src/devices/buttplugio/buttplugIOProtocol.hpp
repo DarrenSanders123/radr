@@ -14,7 +14,8 @@ class ButtplugIoProtocol {
 
   public:
     // Constructor accepting the service UUID and config
-    ButtplugIoProtocol(const String& configFileName,
+    ButtplugIoProtocol(const NimBLEUUID& serviceUUID,
+                       const String& configFileName,
                        const JsonObjectConst& characteristicsConfig)
         : serviceUUID(serviceUUID), config() {
         // Copy the characteristics data into our own config document

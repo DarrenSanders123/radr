@@ -12,23 +12,35 @@
 
 #include <NimBLEDevice.h>
 #include <esp_log.h>
-#include <queue>
-#include <regex>
 
+#include "blePairing.h"
 #include "rad_ble.h"
+#include "utils/psramTask.h"
 
 static const char *TAG_COMS = "COMS";
 
-static const NimBLEAdvertisedDevice *advDevice;
+// More than fit on the device list; bounds the memory a crowded room costs.
+static constexpr size_t kMaxDiscoveredDevices = 16;
+
 static std::string lastAddress;
-
 std::string lastConnectedAddress() { return lastAddress; }
-static bool doConnect = false;
-static uint32_t scanTimeMs =
-    0; /** scan time in milliseconds, 0 = scan forever */
 
-static std::queue<String> commandQueue;
+// Written by the BLE host task (scan results) and read by the UI and the
+// state machine; every access holds discoveredDevicesLock.
 static std::vector<DiscoveredDevice> discoveredDevices;
+namespace {
+SemaphoreHandle_t discoveredDevicesLock() {
+    static SemaphoreHandle_t lock = xSemaphoreCreateMutex();
+    return lock;
+}
+
+struct DiscoveredDevicesGuard {
+    DiscoveredDevicesGuard() { xSemaphoreTake(discoveredDevicesLock(), portMAX_DELAY); }
+    ~DiscoveredDevicesGuard() { xSemaphoreGive(discoveredDevicesLock()); }
+    DiscoveredDevicesGuard(const DiscoveredDevicesGuard &) = delete;
+    DiscoveredDevicesGuard &operator=(const DiscoveredDevicesGuard &) = delete;
+};
+}  // namespace
 
 struct ScanMonitorRequest {
     int timeoutMs;
@@ -48,6 +60,20 @@ class PeripheralCallbacks final : public NimBLEServerCallbacks {
         radBleServer.onDisconnect(connection.getConnHandle());
         server->startAdvertising();
     }
+
+    // Passkey pairing (services/blePairing.h): the RAD BLE server supplies a
+    // fresh code for each pairing and decides which pairings to keep.
+    uint32_t onPassKeyDisplay() override {
+        return radBleServer.onPassKeyDisplay();
+    }
+
+    void onConfirmPassKey(NimBLEConnInfo &connection, uint32_t passkey) override {
+        radBleServer.onConfirmPassKey(connection, passkey);
+    }
+
+    void onAuthenticationComplete(NimBLEConnInfo &connection) override {
+        radBleServer.onAuthenticationComplete(connection);
+    }
 } peripheralCallbacks;
 
 /** Define a class to handle the callbacks when scan events are received */
@@ -55,23 +81,22 @@ class ScanCallbacks : public NimBLEScanCallbacks {
     void onResult(const NimBLEAdvertisedDevice *advertisedDevice) override {
         // get all service UUIDs
         const DeviceFactory *factory = nullptr;
+        NimBLEUUID matchedService;
         auto countOfServiceUUIDs = advertisedDevice->getServiceUUIDCount();
+        // No yield in here: this runs on the BLE host task with a pointer
+        // into NimBLE's scan results, and the less time it holds it the
+        // better. Other people's devices are not logged: only a supported
+        // one is, by its service and without its name.
+        const std::string name = advertisedDevice->getName();
         for (int i = 0; i < countOfServiceUUIDs; i++) {
-            vTaskDelay(1);
-            auto serviceUUID = advertisedDevice->getServiceUUID(i);
+            const NimBLEUUID serviceUUID = advertisedDevice->getServiceUUID(i);
 
-            auto name = advertisedDevice->getName();
-
-            // print the service UUID and name
-            ESP_LOGI("DEBUG_FOLLOWER", "Service UUID: %s, Name: %s",
-                     serviceUUID.toString().c_str(), name.c_str());
-
-            // check if the service UUID is in the registry
-            factory = getDeviceFactory(serviceUUID);
+            // check if the service UUID is in the registry; a Buttplug
+            // service also needs a name its protocol knows
+            factory = findDeviceFactory(serviceUUID, name);
 
             if (factory != nullptr) {
-                ESP_LOGI("DEBUG_FOLLOWER", "Found factory for service UUID: %s",
-                         serviceUUID.toString().c_str());
+                matchedService = serviceUUID;
                 break;
             }
         }
@@ -81,25 +106,27 @@ class ScanCallbacks : public NimBLEScanCallbacks {
         }
 
         // Check if device already exists in list (by address)
-        std::string address = advertisedDevice->getAddress().toString();
+        const NimBLEAddress address = advertisedDevice->getAddress();
+        DiscoveredDevicesGuard guard;
         for (auto &dev : discoveredDevices) {
-            if (dev.advertisedDevice->getAddress().toString() == address) {
+            if (dev.advertisement.getAddress() == address) {
                 // Update RSSI if device already in list
                 dev.rssi = advertisedDevice->getRSSI();
                 return;
             }
         }
+        if (discoveredDevices.size() >= kMaxDiscoveredDevices) return;
 
         // Add new device to list
         DiscoveredDevice newDevice;
-        newDevice.advertisedDevice = advertisedDevice;
+        newDevice.advertisement = *advertisedDevice;
         newDevice.factory = factory;
+        newDevice.service = matchedService;
         newDevice.name = advertisedDevice->getName().c_str();
         newDevice.rssi = advertisedDevice->getRSSI();
-        discoveredDevices.push_back(newDevice);
-
-        ESP_LOGI(TAG_COMS, "Found device: %s (RSSI: %d)",
-                 newDevice.name.c_str(), newDevice.rssi);
+        ESP_LOGI(TAG_COMS, "Found a supported device: service %s (RSSI: %d)",
+                 matchedService.toString().c_str(), newDevice.rssi);
+        discoveredDevices.push_back(std::move(newDevice));
 
         return;
     }
@@ -124,65 +151,12 @@ void notifyCB(NimBLERemoteCharacteristic *pRemoteCharacteristic, uint8_t *pData,
     ESP_LOGV(TAG_COMS, "%s", str.c_str());
 }
 
-/** Handles the provisioning of clients and connects / interfaces with the
- * server */
-bool connectToServer() {
-    if (advDevice == nullptr) {
-        ESP_LOGE(TAG_COMS, "connectToServer called with null advDevice");
-        return false;
-    }
-
-    return true;
-}
-
-void sendCommand(const String &command) {
-    // Only allow commands of the form:
-    // set:depth|sensation|pattern|speed|stroke:0-100 Example: set:speed:75
-
-    // Regex: ^set:(depth|sensation|pattern|speed|stroke):([0-9]{1,3})$
-    // Value must be 0-100
-
-    std::regex cmdRegex(
-        "^set:(depth|sensation|pattern|speed|stroke):([0-9]{1,3})$");
-    std::cmatch match;
-    if (std::regex_match(command.c_str(), match, cmdRegex)) {
-        int value = atoi(match[2].str().c_str());
-        if (value >= 0 && value <= 100) {
-            std::string cmdType = match[1].str();
-
-            // Remove any previous commands of the same type from the queue
-            std::queue<String> tempQueue;
-            while (!commandQueue.empty()) {
-                String queuedCmd = commandQueue.front();
-                commandQueue.pop();
-
-                std::cmatch queuedMatch;
-                if (std::regex_match(queuedCmd.c_str(), queuedMatch,
-                                     cmdRegex)) {
-                    std::string queuedType = queuedMatch[1].str();
-                    if (queuedType == cmdType) {
-                        // Skip this command (removes previous of same type)
-                        continue;
-                    }
-                }
-                tempQueue.push(queuedCmd);
-            }
-            // Restore the filtered queue
-            commandQueue = tempQueue;
-
-            // Add the new command
-            commandQueue.push(command);
-            return;
-        }
-    }
-    ESP_LOGW(TAG_COMS, "Invalid command format: %s", command.c_str());
-}
-
 void initBLE() {
     ESP_LOGI(TAG_COMS, "Starting NimBLE Client");
 
     /** Initialize NimBLE and set the device name */
     static String deviceName = radble::loadDeviceName("RADR");
+    installBleStoreGuard();
     NimBLEDevice::init(deviceName.c_str());
     NimBLEDevice::setMTU(512);
 
@@ -192,6 +166,16 @@ void initBLE() {
 
     /** Set the callbacks to call when scan events occur, no duplicates */
     pScan->setScanCallbacks(&scanCallbacks, false);
+    // NimBLE keeps its default result storage. With setMaxResults(0) its
+    // stop() frees every stored advertisement on the calling task, and
+    // stop() runs on several tasks while the BLE host task may still be in
+    // onResult with one of them. The results are freed when the next scan
+    // starts (no scan running then); the device list holds its own copies.
+    // Report a scannable device only once its scan response arrives, as
+    // before NimBLE-Arduino 2.5. Its timed report of devices still waiting
+    // for one reads the waiting list on the BLE host task while stop() clears
+    // it on ours; with the timeout off that timer never runs.
+    pScan->setScanResponseTimeout(0);
 
     /** Set scan interval (how often) and window (how long) in milliseconds */
     pScan->setInterval(100);
@@ -222,31 +206,62 @@ void initBLE() {
     ESP_LOGI(TAG_COMS, "Scanning for peripherals");
 }
 
-std::vector<DiscoveredDevice> &getDiscoveredDevices() {
+std::vector<DiscoveredDevice> getDiscoveredDevices() {
+    DiscoveredDevicesGuard guard;
     return discoveredDevices;
 }
 
+size_t getDiscoveredDeviceCount() {
+    DiscoveredDevicesGuard guard;
+    return discoveredDevices.size();
+}
+
 void clearDiscoveredDevices() {
+    DiscoveredDevicesGuard guard;
     discoveredDevices.clear();
+    discoveredDevices.shrink_to_fit();
     ESP_LOGI(TAG_COMS, "Cleared discovered devices list");
 }
 
 void connectToDiscoveredDevice(int index) {
-    if (index < 0 || index >= discoveredDevices.size()) {
-        ESP_LOGE(TAG_COMS, "Invalid device index: %d", index);
-        return;
+    DiscoveredDevice selected;
+    {
+        DiscoveredDevicesGuard guard;
+        if (index < 0 || index >= (int)discoveredDevices.size()) {
+            ESP_LOGE(TAG_COMS, "Invalid device index: %d", index);
+            fireStateMachineConnectedErrorEvent();
+            return;
+        }
+        selected = discoveredDevices[index];
     }
-
-    const DiscoveredDevice &selectedDevice = discoveredDevices[index];
-    ESP_LOGI(TAG_COMS, "Connecting to device: %s", selectedDevice.name.c_str());
+    ESP_LOGI(TAG_COMS, "Connecting to device: %s", selected.name.c_str());
 
     // Stop scanning
     NimBLEDevice::getScan()->stop();
 
-    // Create device instance
-    advDevice = selectedDevice.advertisedDevice;
-    lastAddress = selectedDevice.advertisedDevice->getAddress().toString();
-    device = (*selectedDevice.factory)(selectedDevice.advertisedDevice);
+    // A device left over from an earlier attempt must not leak or keep its
+    // client callbacks.
+    if (device != nullptr) {
+        Device *leftover = device;
+        device = nullptr;
+        Device::destroy(leftover);
+    }
+
+    lastAddress = selected.advertisement.getAddress().toString();
+
+    // Create device instance; it copies the advertisement.
+    Device *created =
+        (*selected.factory)(&selected.advertisement, selected.service);
+    if (created == nullptr) {
+        updateStatusText("This device is not supported.");
+        fireStateMachineConnectedErrorEvent();
+        return;
+    }
+    device = created;
+    if (!created->startConnection()) {
+        // The connected_error_event transition destroys the device.
+        fireStateMachineConnectedErrorEvent();
+    }
 }
 
 bool startScanWithTimeout(int timeoutMs, void (*onComplete)()) {
@@ -263,7 +278,7 @@ bool startScanWithTimeout(int timeoutMs, void (*onComplete)()) {
     // NOTE: Stack size must be large enough to handle the callback chain,
     // which includes state machine processing and UI operations
     auto *request = new ScanMonitorRequest{timeoutMs, onComplete, generation};
-    if (xTaskCreate(
+    if (createInternalTask(
         [](void *param) {
             auto *request = static_cast<ScanMonitorRequest *>(param);
 
@@ -291,7 +306,7 @@ bool startScanWithTimeout(int timeoutMs, void (*onComplete)()) {
             delete request;
             vTaskDelete(NULL);
         },
-        "scanMonitor", 8192, request, 1, NULL) != pdPASS) {
+        "scanMonitor", 8192, request, 1, nullptr, tskNO_AFFINITY) != pdPASS) {
         delete request;
         ++scanGeneration;
         pScan->stop();

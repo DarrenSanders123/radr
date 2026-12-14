@@ -42,7 +42,9 @@ static const char NEW_DEVICE_SERVICE_ID[] PROGMEM = "xxxxxxxx-xxxx-xxxx-xxxx-xxx
 // src/devices/registry.cpp
 #include "your_vendor/your_device/your_device.h"
 
-Device *createYourDevice(const NimBLEAdvertisedDevice *ad) {
+// `service` is the advertised service UUID the device was listed by.
+Device *createYourDevice(const NimBLEAdvertisedDevice *ad,
+                         const NimBLEUUID &service) {
     return new YourDeviceClass(ad);
 }
 

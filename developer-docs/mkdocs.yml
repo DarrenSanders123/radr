@@ -27,6 +27,7 @@ nav:
               - Overview: hardware/printed-parts/part-by-part/index.md
               - Remote Top: hardware/printed-parts/part-by-part/remote-top.md
               - Remote Bottom: hardware/printed-parts/part-by-part/remote-bottom.md
+              - Battery Cover: hardware/printed-parts/part-by-part/battery-cover.md
               - Remote Knob: hardware/printed-parts/part-by-part/remote-knob.md
               - Buttons: hardware/printed-parts/part-by-part/buttons.md
               - Power Switch: hardware/printed-parts/part-by-part/power-switch.md
@@ -36,6 +37,7 @@ nav:
           - Battery and Power: hardware/specifications/battery-and-power.md
           - Feedback and Indicators: hardware/specifications/feedback-and-indicators.md
   - Development:
+      - Screens and Flows: development/screens-and-flows.md
       - Display Capture: development/screen-capture.md
       - Serial Identity: development/serial-identity.md
   - Tools:

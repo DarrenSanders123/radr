@@ -1,6 +1,9 @@
 #include "devices/researchAndDesire/ossm/ossm_state.h"
 #include "events.hpp"
+#include "pages/linkPairing.h"
 #include "pages/ossmSettings.h"
+#include "services/bleControl.h"
+#include "services/blePairing.h"
 #include "services/encoder.h"
 #include "tasks/update.h"
 
@@ -30,6 +33,10 @@ const auto hasSoftwareUpdate =
 template <typename Event = done>
 const auto updateFailed =
     [](const Event &event) { return !updateFailureReason.isEmpty(); };
+
+// The right button was pressed on the remote itself (see events.hpp).
+const auto pressedByHand =
+    [](const right_button_pressed &event) { return event.byHand; };
 
 template <typename Event = right_button_pressed>
 const auto isOnline =
@@ -97,8 +104,50 @@ const auto ossmSettingsSaved = []() -> bool {
     return ossmSettings::saveSucceeded();
 };
 
+// The Bluetooth control prompt has been on screen long enough to answer.
+const auto isBleConsentArmed = []() -> bool { return bleConsentPromptArmed(); };
+
+// The Bluetooth Pairing page shows "closed" (services/blePairing.h).
+const auto isBlePairingClosed = []() -> bool {
+    return blePairingView().status == ble_pairing::Status::Closed;
+};
+
 const auto isConnected = []() -> bool {
     return device != nullptr && device->isConnected;
+};
+
+// A connected_event belongs to the current, connected device. One from a
+// connection task whose device was destroyed meanwhile is stale.
+const auto isCurrentConnection = [](const connected_event &event) -> bool {
+    return device != nullptr && device->isConnected &&
+           (event.source == nullptr || event.source == device);
+};
+
+// --- Pairing the remote with a peripheral by code (pages/linkPairing.h)
+
+// The pairing request comes from the current device's connection task.
+const auto isCurrentPairingRequest =
+    [](const link_pairing_needed_event &event) -> bool {
+    return device != nullptr && event.source == device;
+};
+
+// A pairing attempt was made and did not finish.
+const auto isPairingRetry = [](const link_pairing_needed_event &event) -> bool {
+    return event.afterFailure;
+};
+
+const auto linkCodeOnFirstDigit = []() -> bool {
+    return linkCode::onFirstDigit();
+};
+
+const auto linkCodeOnLastDigit = []() -> bool {
+    return linkCode::onLastDigit();
+};
+
+// The connected device may be sent this remote's Wi-Fi password: only an
+// OSSM paired with the remote by code (Device::canShareWiFi).
+const auto canShareDeviceWifi = []() -> bool {
+    return device != nullptr && device->canShareWiFi();
 };
 
 const auto isSimplePenetrationMode = []() -> bool {

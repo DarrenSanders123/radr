@@ -8,19 +8,22 @@
 #include <components/TextButton.h>
 #include <constants/Sizes.h>
 #include <devices/device.h>
+#include <freertos/queue.h>
 
 #include "data.hpp"
 #include "devices/buttplugio/buttplugIOProtocol.hpp"
+#include "lovenseReply.h"
 #include "services/display.h"
 #include "services/encoder.h"
 
 class LovenseDevice : public Device, public ButtplugIoProtocol {
   public:
     LovenseDevice(const NimBLEAdvertisedDevice *advertisedDevice,
-                  const String &configFileName,
+                  const NimBLEUUID &service, const String &configFileName,
                   const JsonObjectConst &characteristicsConfig)
         : Device(advertisedDevice),
-          ButtplugIoProtocol(configFileName, characteristicsConfig) {
+          ButtplugIoProtocol(service, configFileName, characteristicsConfig),
+          replies(xQueueCreate(1, sizeof(lovense::Reply))) {
         ESP_LOGI("LOVENSE", "LovenseDevice constructor");
         // We assume these characteristics are present.
 
@@ -45,13 +48,25 @@ class LovenseDevice : public Device, public ButtplugIoProtocol {
                  nullptr,
                  [this](NimBLERemoteCharacteristic *pRemoteCharacteristic,
                         uint8_t *pData, size_t length, bool isNotify) {
-                     rxValue = String(reinterpret_cast<char *>(pData), length);
-                     ESP_LOGD("LOVENSE", "Notification received, value: %s",
-                              rxValue.c_str());
+                     // Runs on the BLE host task: the reply goes to the
+                     // connection task through the queue, newest only.
+                     if (replies == nullptr) return;
+                     const lovense::Reply reply =
+                         lovense::makeReply(pData, length);
+                     xQueueOverwrite(replies, &reply);
+                     ESP_LOGD("LOVENSE", "Notification received (%u bytes)",
+                              static_cast<unsigned>(length));
                  }}}};
     }
 
     ~LovenseDevice() override {
+        // Waits for a notification in progress; later ones never reach the
+        // queue.
+        notifyGate->close();
+        if (replies != nullptr) vQueueDelete(replies);
+    }
+
+    void onTeardown() override {
         // RADR is about to drop the link (the user left the device or
         // disconnected it). Nothing guarantees that the toy stops by itself,
         // so stop it first and give the write time to leave the radio.
@@ -61,12 +76,15 @@ class LovenseDevice : public Device, public ButtplugIoProtocol {
         }
     }
 
-    String rxValue = "";
     float vibrateIntensity = 0;
     int leftFocusedIndex = 0;
 
     String getIdentifier() override {
-        rxValue = "";
+        if (replies == nullptr) {
+            ESP_LOGW("LOVENSE", "No reply queue; using defaults");
+            return "";
+        }
+        xQueueReset(replies);
         // This is required to parse the config file.
         // Resend "DeviceType;" every 250ms until the toy answers. Give up
         // after a few seconds so a toy that never answers cannot block the
@@ -75,13 +93,13 @@ class LovenseDevice : public Device, public ButtplugIoProtocol {
         const TickType_t timeout = 5000 / portTICK_PERIOD_MS;
         const TickType_t startTick = xTaskGetTickCount();
         TickType_t lastSendTick = startTick;
+        lovense::Reply reply;
 
-        do {
-            vTaskDelay(
-                50 /
-                portTICK_PERIOD_MS);  // check frequently for rxValue updates
-
-            // Every 250ms, resend the command if rxValue not set
+        // Check frequently for a reply.
+        while (xQueueReceive(replies, &reply, 50 / portTICK_PERIOD_MS) !=
+                   pdTRUE ||
+               reply.length == 0) {
+            // Every 250ms, resend the command until the toy answers
             TickType_t currentTick = xTaskGetTickCount();
             if ((currentTick - startTick) >= timeout) {
                 ESP_LOGW("LOVENSE", "No DeviceType reply; using defaults");
@@ -91,19 +109,11 @@ class LovenseDevice : public Device, public ButtplugIoProtocol {
                 send("tx", "DeviceType;");
                 lastSendTick = currentTick;
             }
-
-        } while (rxValue.isEmpty());
-
-        auto deviceType = rxValue;
-        String firstLetter = deviceType;
-        int colonIndex = deviceType.indexOf(':');
-        if (colonIndex != -1) {
-            firstLetter = deviceType.substring(0, colonIndex);
-        } else {
-            firstLetter = deviceType.substring(0, 1);
         }
 
-        return firstLetter;
+        // "C:11:0082059AD3BD;" is "C"; anything else is "" (defaults).
+        return String(
+            lovense::identifierFromReply(reply.text, reply.length).c_str());
     }
 
     void onConnect() override {
@@ -116,9 +126,9 @@ class LovenseDevice : public Device, public ButtplugIoProtocol {
         isConnected = true;
     }
 
-    NimBLEUUID getServiceUUID() override {
-        return advertisedDevice->getServiceUUID();
-    }
+    // The advertised service the device was listed by, which need not be
+    // the first one it advertises.
+    NimBLEUUID getServiceUUID() override { return serviceUUID; }
 
     void drawControls() override {
         leftEncoder.setBoundaries(0, 16);
@@ -159,6 +169,11 @@ class LovenseDevice : public Device, public ButtplugIoProtocol {
     }
 
     const char *getName() override { return "Lovense"; }
+
+  private:
+    // Replies from the toy's "rx" characteristic (lovense::Reply), written
+    // by the BLE host task and read by getIdentifier on the connection task.
+    QueueHandle_t replies = nullptr;
 };
 
 #endif  // LOVENSE_DEVICE_HPP

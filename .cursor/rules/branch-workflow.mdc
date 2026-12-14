@@ -5,10 +5,15 @@ description: Required branch, pull request, and merge workflow
 
 # Branch and pull request workflow
 
+The full rules are under "Branch and Release Policy" in `AGENTS.md`; keep this summary in step with them.
+
+- `main` is production. `staging` is release-candidate work, promoted to `main` as a whole, so everything merged into `staging` ships at the next promotion.
 - Fetch `origin` before branching.
-- Feature and release work starts from `origin/staging` and opens a pull request into `staging`.
-- Urgent hotfix work starts from `origin/main` and opens a pull request into `main`. The first word of the PR title must be the standalone word `hotfix`, case-insensitively.
+- Hotfix (an urgent fix for a production problem): start from `origin/main` and open a ready-for-review pull request into `main`. Firmware hotfixes come from a `fix/<issue>` branch (an owner prefix such as `AJ/fix/<issue>` also works); `PR target policy` refuses other firmware changes into `main`.
+- Feature: start from `origin/staging` and open a ready-for-review pull request into `staging` once the work is complete, tested and meant to ship. It is checked and tested before it merges. Do not open or merge a `staging` to `main` promotion unless AJ asks for one.
+- Experimental or unfinished work, hardware concepts included: open a draft pull request into `staging` and leave it as a draft. Never merge a draft, and never merge experimental work into `staging` to keep it somewhere. If unsure, keep it a draft.
+- Firmware merged into `main` becomes a `validating` candidate, then the latest build on the Internal channel (R+D devices only). A person promotes it by hand on the admin firmware page: Alpha, then Beta, then Production. Never skip that step.
 - Normal production promotion is a same-repository `staging` to `main` pull request.
-- After a hotfix lands in `main`, immediately open or update a `main` to `staging` synchronization pull request.
+- After a merge into `main`, `hotfix-sync.yml` merges `main` back into `staging` itself; it opens a `main` to `staging` pull request only when the two changed the same code.
 - Squash feature and hotfix PRs into one focused commit with a concise, imperative title.
 - Merge `staging` to `main` and `main` to `staging` synchronization PRs with merge commits. Never squash or rebase long-lived branch synchronization PRs.

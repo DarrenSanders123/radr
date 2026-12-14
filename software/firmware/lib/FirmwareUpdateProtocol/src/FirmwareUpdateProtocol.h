@@ -133,6 +133,23 @@ inline bool isArtifactRole(const std::string &role) {
     return isInstallableArtifactRole(role) || isMetadataArtifactRole(role);
 }
 
+// The Supabase Storage hosts the dashboard serves firmware from: production
+// (main releases) and staging (staging releases). Both are trusted on every
+// build, because the control plane can move a remote to the other track and
+// then offers that track's releases. Any other host, including any other
+// *.supabase.co project, is refused.
+inline constexpr const char *TRUSTED_ARTIFACT_HOSTS[] = {
+    "acjajruwevyyatztbkdf.supabase.co",
+    "meuaxbjzqrszxdvmacug.supabase.co",
+};
+
+inline bool isTrustedArtifactHost(const std::string &host) {
+    for (const char *trusted : TRUSTED_ARTIFACT_HOSTS) {
+        if (host == trusted) return true;
+    }
+    return false;
+}
+
 inline bool isHttpsArtifactUrl(const std::string &url,
                                const std::string &expectedBucket) {
 #ifdef FLEET_ARTIFACT_PREFIX
@@ -144,7 +161,6 @@ inline bool isHttpsArtifactUrl(const std::string &url,
     }
 #endif
     const std::string prefix = "https://";
-    const std::string hostSuffix = ".supabase.co";
     const std::string storagePath =
         "/storage/v1/object/public/" + expectedBucket +
         "/releases/";
@@ -155,12 +171,7 @@ inline bool isHttpsArtifactUrl(const std::string &url,
     const auto hostEnd = url.find('/', prefix.size());
     if (hostEnd == std::string::npos) return false;
     const std::string host = url.substr(prefix.size(), hostEnd - prefix.size());
-    if (host.size() <= hostSuffix.size() ||
-        host.compare(host.size() - hostSuffix.size(), hostSuffix.size(),
-                     hostSuffix) != 0 ||
-        host.find(':') != std::string::npos) {
-        return false;
-    }
+    if (!isTrustedArtifactHost(host)) return false;
     return url.compare(hostEnd, storagePath.size(), storagePath) == 0;
 }
 
@@ -360,6 +371,137 @@ inline bool decisionMatchesReport(const DeviceReport &report,
     return !decision.shouldUpdate ||
            decision.assignedTrack != report.reportedTrack ||
            !buildIdentifiersMatch(report.currentBuild, decision.buildSha);
+}
+
+// The parts of a release that its signed provenance vouches for. They are
+// read from the verified token, never from the dashboard's answer. A release
+// that installs a filesystem image signs its hash and size as well; both are
+// empty for a release signed without one.
+struct SignedRelease {
+    std::string track;
+    std::string deviceType;
+    std::string hardwareVariant;
+    std::string kind;
+    std::string version;
+    std::string buildSha;
+    std::string applicationSha256;
+    std::uint32_t applicationSizeBytes = 0;
+    std::string filesystemSha256;
+    std::uint32_t filesystemSizeBytes = 0;
+};
+
+// Why an offered update is not installed. A Wi-Fi update is installed only
+// when its signature verifies and covers exactly what the answer offers.
+enum class UpdateRefusal {
+    NONE,
+    // The answer carries no provenance token.
+    MISSING_PROVENANCE,
+    // The token is not signed by a trusted release key, or it names another
+    // track, device type, version or build.
+    INVALID_PROVENANCE,
+    // The token is genuine but does not cover the offered application image,
+    // kind or build, or the offer leaves out the filesystem image it signs.
+    RELEASE_MISMATCH,
+    // The answer asks for an image the signature does not cover: a
+    // filesystem image the token does not sign, or one with another hash or
+    // size.
+    UNSIGNED_ARTIFACT,
+    // The release was built for other hardware.
+    WRONG_HARDWARE,
+};
+
+inline const char *describeUpdateRefusal(UpdateRefusal refusal) {
+    switch (refusal) {
+        case UpdateRefusal::NONE:
+            return "accepted";
+        case UpdateRefusal::MISSING_PROVENANCE:
+            return "the release has no signed provenance";
+        case UpdateRefusal::INVALID_PROVENANCE:
+            return "the release's provenance does not verify";
+        case UpdateRefusal::RELEASE_MISMATCH:
+            return "the signed provenance does not cover the offered release";
+        case UpdateRefusal::UNSIGNED_ARTIFACT:
+            return "the release asks for an image that is not signed";
+        case UpdateRefusal::WRONG_HARDWARE:
+            return "the release was built for other hardware";
+    }
+    return "refused";
+}
+
+// The one image of an offer with `role` ("application" or "filesystem").
+// Returns nullptr when there is none; sets `duplicate` when there is more
+// than one.
+inline const Artifact *offeredImage(const Decision &decision, const char *role,
+                                    bool &duplicate) {
+    const Artifact *found = nullptr;
+    duplicate = false;
+    for (std::size_t index = 0; index < decision.artifactCount; ++index) {
+        const Artifact &artifact = decision.artifacts[index];
+        if (artifact.role != role) continue;
+        if (found != nullptr) duplicate = true;
+        found = &artifact;
+    }
+    return found;
+}
+
+// Decides whether a verified signature covers an offered update. `release`
+// holds the claims of a token whose signature has already been verified
+// against a trusted release key. `hardwareVariant` is the hardware this
+// firmware was built for; a token that names a hardware variant must name it.
+// Every installable image of the offer must be signed: the application
+// always, and a filesystem image only when the token signs its hash and size.
+// An older version is accepted like a newer one: a rollback set on the admin
+// firmware page is a signed release like any other.
+inline UpdateRefusal checkSignedOffer(const DeviceReport &running,
+                                      const Decision &decision,
+                                      const std::string &hardwareVariant,
+                                      const SignedRelease &release) {
+    bool duplicateApplication = false;
+    bool duplicateFilesystem = false;
+    const Artifact *application =
+        offeredImage(decision, "application", duplicateApplication);
+    const Artifact *filesystem =
+        offeredImage(decision, "filesystem", duplicateFilesystem);
+    if (application == nullptr || duplicateApplication) {
+        return UpdateRefusal::RELEASE_MISMATCH;
+    }
+    for (std::size_t index = 0; index < decision.artifactCount; ++index) {
+        const std::string &role = decision.artifacts[index].role;
+        if (!isInstallableArtifactRole(role) && !isMetadataArtifactRole(role)) {
+            return UpdateRefusal::UNSIGNED_ARTIFACT;
+        }
+    }
+    if (release.track != decision.assignedTrack ||
+        release.deviceType != running.deviceType ||
+        release.version != decision.nextHopVersion ||
+        release.kind != decision.kind ||
+        (!decision.buildSha.empty() &&
+         !buildIdentifiersMatch(release.buildSha, decision.buildSha)) ||
+        !isSha256(release.applicationSha256) ||
+        release.applicationSha256 != application->sha256 ||
+        release.applicationSizeBytes == 0 ||
+        release.applicationSizeBytes != application->sizeBytes) {
+        return UpdateRefusal::RELEASE_MISMATCH;
+    }
+    const bool signsFilesystem =
+        !release.filesystemSha256.empty() || release.filesystemSizeBytes != 0;
+    if (filesystem != nullptr) {
+        if (duplicateFilesystem || !isSha256(release.filesystemSha256) ||
+            release.filesystemSha256 != filesystem->sha256 ||
+            release.filesystemSizeBytes == 0 ||
+            release.filesystemSizeBytes != filesystem->sizeBytes) {
+            return UpdateRefusal::UNSIGNED_ARTIFACT;
+        }
+    } else if (signsFilesystem) {
+        // The release was signed with a filesystem image; the application is
+        // never installed without it.
+        return UpdateRefusal::RELEASE_MISMATCH;
+    }
+    if (!release.hardwareVariant.empty() &&
+        release.hardwareVariant != hardwareVariant) {
+        return UpdateRefusal::WRONG_HARDWARE;
+    }
+    return UpdateRefusal::NONE;
 }
 
 }  // namespace firmware

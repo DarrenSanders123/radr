@@ -5,7 +5,7 @@
 4,RADR PCB assembly,PCA,RADR PCB v0.4 populated circuit-board assembly,1,each,–,RADR-PCB-V0.4,JLCPCB,–,pcb/RADR - PCB Design Files v0.4/PCB - OSSM Wireless v0.4.pcbdoc,Top-level PCB assembly line item; detailed PCB EBOM remains in pcb/RADR BOM - OSSM Wireless - v0.4 - S3.xlsx.
 5,Front housing,FDM,FDM-printed RADR front/top housing,1,each,–,–,–,–,Print Files/Remote - Top V1.01.step,–
 6,Back housing,FDM,FDM-printed RADR back/bottom housing,1,each,–,–,–,–,Print Files/Remote - Bottom.step,–
-7,Battery flap,FDM,FDM-printed battery flap,1,each,–,–,–,–,Print Files/Remote - Bottom.step,–
+7,Battery flap,FDM,FDM-printed battery flap,1,each,–,–,–,–,Print Files/Remote - Battery Cover.step,–
 8,Side button,FDM,FDM-printed side button,2,each,–,–,–,–,Print Files/Buttons.step,–
 9,Middle button,FDM,FDM-printed middle button,1,each,–,–,–,–,Print Files/Buttons.step,–
 10,Power slider button,FDM,FDM-printed power slider button,1,each,–,–,–,–,Print Files/Power Switch.step,–

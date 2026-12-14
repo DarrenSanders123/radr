@@ -1,4 +1,5 @@
 #include "services/radHil.h"
+#include "services/hardwareHealth.h"
 #include "menus.h"
 #include "utils/psramTask.h"
 
@@ -23,6 +24,12 @@ int activeMenuCount = numMainMenu;
 int currentOption = 0;
 int activeTab = 0;
 int tabBarHeight = 0;
+
+void selectOssmMenu() {
+    activeMenu = device != nullptr && device->hasForceLimit() ? &ossmHatMenu
+                                                              : &ossmMenu;
+    activeMenuCount = activeMenu->size();
+}
 
 static const int scrollWidth = 6;
 
@@ -285,6 +292,8 @@ void drawMenuTask(void *pvParameters) {
 
     while (isInCorrectState() && !menuTaskExitRequested) {
         radHilProgress(stateMachine->is("main_menu"_s));
+        // A heartbeat from another task alone must not hide a frozen menu.
+        if (isInMainMenu()) hardwareHealthMenuProgress();
         // Shoulder button polling for tab switching (main_menu only)
         if (isInMainMenu() && tabBarHeight > 0) {
             bool curLeftShoulder = digitalRead(pins::BTN_L_SHOULDER);
@@ -298,8 +307,7 @@ void drawMenuTask(void *pvParameters) {
                 activeTab = (activeTab == 0) ? 1 : 0;
                 if (activeTab == 0) {
                     if (device != nullptr && device->isConnected) {
-                        activeMenu = &ossmMenu;
-                        activeMenuCount = numOssmMenu;
+                        selectOssmMenu();
                     } else {
                         activeMenu = nullptr;
                         activeMenuCount = 0;
@@ -405,6 +413,9 @@ void stopMenuTask() {
     // If an existing task is running, request cooperative exit and wait
     if (menuTaskHandle != NULL) {
         menuTaskExitRequested = true;
+        // Called from the menu task itself: it exits on its own. Waiting
+        // here would wait on ourselves.
+        if (xTaskGetCurrentTaskHandle() == menuTaskHandle) return;
         const TickType_t waitStart = xTaskGetTickCount();
         const TickType_t waitTimeout = pdMS_TO_TICKS(100);
         while (menuTaskHandle != NULL &&
@@ -446,7 +457,7 @@ static volatile bool deviceListTaskExitRequested = false;
 void buildDeviceListMenu() {
     deviceListMenu.clear();
     
-    auto& devices = getDiscoveredDevices();
+    const auto devices = getDiscoveredDevices();
     
     if (devices.empty()) {
         // Add a "No devices found" placeholder
@@ -508,6 +519,7 @@ void drawDeviceListTask(void *pvParameters) {
     while (isInCorrectState() && !deviceListTaskExitRequested) {
         // The normal device picker is idle: no remote control is active.
         radHilProgress(true);
+        hardwareHealthMenuProgress();
         int rawEncoderValue = rightEncoder.readEncoder();
         currentOption = rawEncoderValue;
         

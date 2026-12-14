@@ -2,6 +2,54 @@
 
 #include "FirmwareUpdateProtocol.h"
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace firmware::provenance {
+
+inline int base64Value(char value) {
+    if (value >= 'A' && value <= 'Z') return value - 'A';
+    if (value >= 'a' && value <= 'z') return value - 'a' + 26;
+    if (value >= '0' && value <= '9') return value - '0' + 52;
+    if (value == '-') return 62;
+    if (value == '_') return 63;
+    return -1;
+}
+
+// Decodes unpadded base64url, as a compact JWS spells its parts. Padding,
+// '+' or '/', any other character, a length no encoding produces and unused
+// trailing bits that are not zero are all refused, so a byte string has
+// exactly one accepted spelling.
+inline bool decodeBase64Url(const std::string &input,
+                            std::vector<unsigned char> &output) {
+    output.clear();
+    if (input.empty() || input.size() % 4 == 1) return false;
+    output.reserve(input.size() / 4 * 3 + 2);
+    std::uint32_t buffer = 0;
+    int bits = 0;
+    for (const char character : input) {
+        const int value = base64Value(character);
+        if (value < 0) {
+            output.clear();
+            return false;
+        }
+        buffer = ((buffer << 6) | static_cast<std::uint32_t>(value)) & 0xffffffu;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            output.push_back(static_cast<unsigned char>((buffer >> bits) & 0xff));
+        }
+    }
+    if (bits > 0 && (buffer & ((1u << bits) - 1u)) != 0) {
+        output.clear();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace firmware::provenance
+
 #if defined(ARDUINO_ARCH_ESP32)
 
 #include <Preferences.h>
@@ -11,7 +59,6 @@
 
 #include <array>
 #include <cstring>
-#include <vector>
 
 namespace firmware::provenance {
 
@@ -28,15 +75,10 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaXWHINx1VmUw0eMf5xCX5T5w24IZ
 -----END PUBLIC KEY-----
 )KEY";
 
-struct Claims {
+// A verified token's claims: the release it signs (SignedRelease) plus the
+// signing key and the hash of the image as it runs.
+struct Claims : SignedRelease {
     std::string keyId;
-    std::string track;
-    std::string deviceType;
-    std::string version;
-    std::string buildSha;
-    std::string kind;
-    std::string applicationSha256;
-    std::uint32_t applicationSizeBytes = 0;
     std::string runtimeImageSha256;
 };
 
@@ -67,34 +109,6 @@ inline bool provenanceBuildIdentifiersMatch(const std::string &left,
     return true;
 }
 
-inline int base64Value(char value) {
-    if (value >= 'A' && value <= 'Z') return value - 'A';
-    if (value >= 'a' && value <= 'z') return value - 'a' + 26;
-    if (value >= '0' && value <= '9') return value - '0' + 52;
-    if (value == '-' || value == '+') return 62;
-    if (value == '_' || value == '/') return 63;
-    return -1;
-}
-
-inline bool decodeBase64Url(const std::string &input,
-                            std::vector<unsigned char> &output) {
-    output.clear();
-    unsigned int buffer = 0;
-    int bits = 0;
-    for (char character : input) {
-        if (character == '=') break;
-        const int value = base64Value(character);
-        if (value < 0) return false;
-        buffer = (buffer << 6) | static_cast<unsigned int>(value);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            output.push_back(static_cast<unsigned char>((buffer >> bits) & 0xff));
-        }
-    }
-    return !output.empty();
-}
-
 inline void appendDerInteger(std::vector<unsigned char> &output,
                              const unsigned char *value) {
     std::size_t start = 0;
@@ -119,8 +133,10 @@ inline bool p1363ToDer(const std::vector<unsigned char> &signature,
 
 inline std::string tokenId(const std::string &token) {
     unsigned char digest[32] = {};
-    mbedtls_sha256_ret(reinterpret_cast<const unsigned char *>(token.data()),
-                       token.size(), digest, 0);
+    if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char *>(token.data()),
+                           token.size(), digest, 0) != 0) {
+        return {};
+    }
     std::vector<unsigned char> value(digest, digest + sizeof(digest));
     static constexpr char ALPHABET[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -169,6 +185,10 @@ inline bool verifyToken(const std::string &token, const DeviceReport &expected,
         std::strcmp(typ, "rad-fw-prov+jws") != 0) {
         return false;
     }
+    // Each release key signs only its own track. A remote the control plane
+    // moves to the other track installs that track's releases, so a token is
+    // accepted for the track the answer assigns (checked below), and only
+    // when it is signed by that track's key.
     const char *publicKey = nullptr;
     const char *keyTrack = nullptr;
     if (std::strcmp(kid, STAGING_KEY_ID) == 0) {
@@ -205,11 +225,16 @@ inline bool verifyToken(const std::string &token, const DeviceReport &expected,
     claims.keyId = kid;
     claims.track = payload["track"] | "";
     claims.deviceType = payload["deviceType"] | "";
+    claims.hardwareVariant = payload["hardwareVariant"] | "";
     claims.version = payload["version"] | "";
     claims.buildSha = payload["buildSha"] | "";
     claims.kind = payload["kind"] | "";
     claims.applicationSha256 = payload["applicationSha256"] | "";
-    claims.applicationSizeBytes = payload["applicationSizeBytes"] | 0;
+    claims.applicationSizeBytes =
+        payload["applicationSizeBytes"] | std::uint32_t{0};
+    claims.filesystemSha256 = payload["filesystemSha256"] | "";
+    claims.filesystemSizeBytes =
+        payload["filesystemSizeBytes"] | std::uint32_t{0};
     claims.runtimeImageSha256 = payload["runtimeImageSha256"] | "";
     return std::strcmp(schema, "rad.firmware.provenance.v1") == 0 &&
            std::strcmp(issuer, "research-and-desire") == 0 &&
@@ -328,29 +353,36 @@ inline void observeCurrent(const DeviceReport &running,
     }
 }
 
-inline void stageUpdate(const DeviceReport &running, const Decision &decision) {
-    if (!decision.shouldUpdate || decision.provenance.empty()) return;
+// Verifies an offered update before anything is downloaded. An update is
+// installed only when the answer carries a token signed by a trusted release
+// key for exactly the offered track, device type, hardware variant, version,
+// build, kind and images: the application, and the filesystem image when the
+// offer has one. An older signed release (a rollback) is accepted.
+// On success the token is kept for the next boot and `signedRelease` holds
+// what the signature vouches for; the installer checks each download against
+// it. A refusal stores nothing and leaves `signedRelease` empty.
+inline UpdateRefusal stageUpdate(const DeviceReport &running,
+                                 const Decision &decision,
+                                 const std::string &hardwareVariant,
+                                 SignedRelease &signedRelease) {
+    signedRelease = SignedRelease{};
+    if (!decision.shouldUpdate) return UpdateRefusal::NONE;
+    if (decision.provenance.empty()) return UpdateRefusal::MISSING_PROVENANCE;
     DeviceReport target = running;
     target.reportedTrack = decision.assignedTrack;
     target.currentVersion = decision.nextHopVersion;
     target.currentBuild = decision.buildSha;
-    std::string applicationSha256;
-    std::uint32_t applicationSizeBytes = 0;
-    for (std::size_t index = 0; index < decision.artifactCount; ++index) {
-        if (decision.artifacts[index].role == "application") {
-            applicationSha256 = decision.artifacts[index].sha256;
-            applicationSizeBytes = decision.artifacts[index].sizeBytes;
-            break;
-        }
-    }
     target.firmwareHash.clear();
     Claims claims;
-    if (verifyToken(decision.provenance, target, claims) &&
-        claims.kind == decision.kind &&
-        claims.applicationSha256 == applicationSha256 &&
-        claims.applicationSizeBytes == applicationSizeBytes) {
-        writeStored("pending", decision.provenance);
+    if (!verifyToken(decision.provenance, target, claims)) {
+        return UpdateRefusal::INVALID_PROVENANCE;
     }
+    const UpdateRefusal refusal =
+        checkSignedOffer(running, decision, hardwareVariant, claims);
+    if (refusal != UpdateRefusal::NONE) return refusal;
+    writeStored("pending", decision.provenance);
+    signedRelease = claims;
+    return UpdateRefusal::NONE;
 }
 
 }  // namespace firmware::provenance

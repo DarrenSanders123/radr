@@ -22,6 +22,7 @@ namespace Colors {
         0x4E8A;  // Forest Green: RGB(76,208,80) - natural green
     constexpr int speed = 0x5013;  // Royal Purple: RGB(80,20,152) - slightly
                                    // lighter than deep royal
+    constexpr int force = 0xF504;  // Amber: RGB(240,160,32) - force limit
 
     // very dark grey for passive/disabled coloring
     constexpr int disabled = 0x1082;

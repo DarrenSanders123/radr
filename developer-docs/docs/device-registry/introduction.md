@@ -15,7 +15,7 @@ RADR uses a two-tier registry system:
 | Tier | Description | Example |
 |------|-------------|---------|
 | Hardcoded | Devices registered directly in code with custom factories | OSSM |
-| Dynamic | Devices loaded from `registry.json` using the ButtplugIO factory | Lovense, Satisfyer, Kiiroo |
+| Dynamic | Devices loaded from `registry.json` using the ButtplugIO factory, for the protocols the remote has a driver for | Lovense |
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -36,37 +36,38 @@ The registry is populated once at device startup via `initRegistry()`.
 
 ## Registry Structure
 
-The registry is a global map that associates service UUIDs with factory functions:
+The registry is one table in PSRAM that associates upper-case service UUIDs with factory functions and, for Buttplug services, the protocol file they use. `DeviceFactory` is defined as:
 
 ```cpp
-std::unordered_map<std::string, DeviceFactory> registry;
+typedef Device *(*DeviceFactory)(const NimBLEAdvertisedDevice *advertisedDevice,
+                                 const NimBLEUUID &service);
 ```
 
-Where `DeviceFactory` is defined as:
-
-```cpp
-typedef Device *(*DeviceFactory)(const NimBLEAdvertisedDevice *advertisedDevice);
-```
+`service` is the advertised service UUID the device was listed by, which need not be the first one it advertises.
 
 ### Key Functions
 
 | Function | Purpose |
 |----------|---------|
 | `initRegistry()` | Populates the registry with hardcoded and dynamic devices |
-| `getDeviceFactory()` | Looks up a factory by service UUID |
+| `findDeviceFactory(uuid, name)` | The factory for a device that advertises `uuid` under `name`, or `nullptr` |
+| `getDeviceProtocolFile(uuid)` | The protocol file of a Buttplug service |
 
 ## Hardcoded Devices
 
-Hardcoded devices are registered directly in `initRegistry()` with a lambda factory. This approach is used for devices with custom protocols that require specialized handling.
+Hardcoded devices are listed in `kExplicitServices` in `src/devices/registry.cpp` with a factory function. `initRegistry()` adds them before `registry.json`, so a file entry can never replace them, and they are found by service UUID alone. This approach is used for devices with custom protocols that require specialized handling.
 
 ### OSSM Example
 
 ```cpp
-registry.emplace(
-    OSSM_SERVICE_ID,  // "522B443A-4F53-534D-0001-420BADBABE69"
-    [](const NimBLEAdvertisedDevice *advertisedDevice) -> Device * {
-        return new OSSM(advertisedDevice);
-    });
+Device *createOssm(const NimBLEAdvertisedDevice *advertisedDevice,
+                   const NimBLEUUID &) {
+    return new OSSM(advertisedDevice);
+}
+
+const ExplicitService kExplicitServices[] = {
+    {OSSM_SERVICE_ID, createOssm},  // "522B443A-4F53-534D-0001-420BADBABE69"
+};
 ```
 
 The OSSM uses a custom BLE protocol with multiple characteristics for speed, depth, sensation, and stroke control. This requires a dedicated device class rather than the generic ButtplugIO implementation.
@@ -97,17 +98,19 @@ The registry maps service UUIDs to arrays of protocol spec files:
 
 Each entry maps a BLE service UUID (key) to one or more protocol specification files (value array).
 
+### Driven Protocols
+
+Every Buttplug device is driven by `LovenseDevice`, which speaks only Lovense's text commands (`DeviceType;`, `Vibrate:n;`) on the protocol's `tx` and `rx` characteristics. `initRegistry()` therefore registers only the service UUIDs whose files include a protocol listed in `DRIVEN_PROTOCOL_FILES` (`src/devices/buttplugio/drivenProtocols.h`, today `/protocols/lovense.json`), and loads that protocol's name patterns. The other files in `data/protocols/` stay on the filesystem but list no devices until a driver for them is added to that list.
+
 ### Factory Flow
 
-When a device with a registered service UUID is discovered:
+When a device advertises a registered Buttplug service UUID:
 
-1. `ButtplugIODeviceFactory` reads `registry.json` from LittleFS
-2. Retrieves the list of spec files for the service UUID
-3. For each spec file:
-   - Loads and parses the JSON configuration
-   - Matches the advertised device name against `communication[0].btle.names` patterns
-   - Extracts TX/RX characteristics for the service UUID
-4. Creates a `LovenseDevice` instance with the matched configuration
+1. During the scan, `findDeviceFactory(uuid, name)` lists the device only if its advertised name matches one of the protocol's `communication[0].btle.names` patterns. Many of these services (Nordic UART, `0xFFF0`) are generic and used by products of every kind.
+2. When the device is chosen, `ButtplugIODeviceFactory` reads that protocol file from LittleFS, checks the name again, and extracts the `tx` and `rx` characteristics for the service UUID the device was listed by
+3. Creates a `LovenseDevice` instance with that service and configuration
+
+Name patterns use `*` for any run of characters; every other character, `+`, `.` and brackets included, matches only itself (`src/devices/buttplugio/nameMatch.h`).
 
 ### Protocol Spec File Format
 
@@ -158,15 +161,15 @@ Spec files follow the Buttplug.io v4 format:
 ```
 
 1. **Scan**: RADR scans for BLE devices
-2. **Extract UUID**: Gets the advertised service UUID
-3. **Registry Lookup**: `getDeviceFactory(serviceUUID)` finds the factory
-4. **Create Device**: Factory instantiates the appropriate device class
+2. **Extract UUID**: Gets each advertised service UUID in turn
+3. **Registry Lookup**: `findDeviceFactory(serviceUUID, name)` finds the factory; the first service that has one is the one the device is listed by
+4. **Create Device**: Factory instantiates the appropriate device class for that service
 
 ## Adding New Device Support
 
 ### Option A: Dynamic (Buttplug.io Registry)
 
-For devices compatible with the Buttplug.io protocol:
+For devices compatible with the Buttplug.io protocol. A device of a protocol that is not in `DRIVEN_PROTOCOL_FILES` is not listed: add the protocol there only together with a driver that speaks its commands.
 
 ### Step 1: Obtain or create the spec file
 
@@ -206,13 +209,17 @@ Implement `getServiceUUID()`, `getName()`, and any device-specific control logic
 
 ### Step 7: Register in initRegistry
 
-Add registration code in `initRegistry()`:
+Add a factory and an entry to `kExplicitServices` in `src/devices/registry.cpp`:
 ```cpp
-registry.emplace(
-    YOUR_SERVICE_UUID,
-    [](const NimBLEAdvertisedDevice *adv) -> Device * {
-        return new YourDevice(adv);
-    });
+Device *createYourDevice(const NimBLEAdvertisedDevice *adv,
+                         const NimBLEUUID &) {
+    return new YourDevice(adv);
+}
+
+const ExplicitService kExplicitServices[] = {
+    {OSSM_SERVICE_ID, createOssm},
+    {YOUR_SERVICE_UUID, createYourDevice},
+};
 ```
 
 ### Step 8: Rebuild firmware

@@ -49,8 +49,10 @@ inline bool postCheck(const char *apiBaseUrl, const DeviceReport &report,
             provenance::tokenId(report.firmwareProvenance);
         esp_http_client_set_header(client, "X-RAD-Firmware-Provenance",
                                    report.firmwareProvenance.c_str());
-        esp_http_client_set_header(client, "X-RAD-Firmware-Provenance-ID",
-                                   provenanceId.c_str());
+        if (!provenanceId.empty()) {
+            esp_http_client_set_header(client, "X-RAD-Firmware-Provenance-ID",
+                                       provenanceId.c_str());
+        }
     }
     if (!report.firmwareHash.empty())
         esp_http_client_set_header(client, "X-RAD-Firmware-Image-SHA256",
@@ -111,10 +113,16 @@ inline std::string sha256Hex(const unsigned char digest[32]) {
 // Null by default; the device sets it to log or show progress.
 inline void (*installProgressHook)(std::uint32_t, std::uint32_t) = nullptr;
 
-inline bool installStreamedArtifact(const Artifact &artifact, int updateCommand,
-                                    String &error) {
+// Streams one image from `url` into the partition `updateCommand` selects and
+// keeps it only when exactly `expectedSizeBytes` bytes arrived and their
+// SHA-256 is `expectedSha256`. Anything else, a hashing error included,
+// aborts the write and the running firmware stays selected.
+inline bool streamVerifiedImage(const std::string &url,
+                                const std::string &expectedSha256,
+                                std::uint32_t expectedSizeBytes,
+                                int updateCommand, String &error) {
     esp_http_client_config_t config = {};
-    config.url = artifact.url.c_str();
+    config.url = url.c_str();
     config.method = HTTP_METHOD_GET;
     config.timeout_ms = 60000;
     config.buffer_size = 4096;
@@ -139,41 +147,51 @@ inline bool installStreamedArtifact(const Artifact &artifact, int updateCommand,
             error = "artifact returned HTTP " + String(status);
         } else if (contentLength >= 0 &&
                    static_cast<std::uint64_t>(contentLength) !=
-                       artifact.sizeBytes) {
+                       expectedSizeBytes) {
             error = "artifact content length mismatch";
-        } else if (!Update.begin(artifact.sizeBytes, updateCommand)) {
+        } else if (!Update.begin(expectedSizeBytes, updateCommand)) {
             error = "update partition rejected artifact";
         } else {
             mbedtls_sha256_context sha;
             mbedtls_sha256_init(&sha);
-            mbedtls_sha256_starts_ret(&sha, 0);
+            bool hashOk = mbedtls_sha256_starts_ret(&sha, 0) == 0;
             std::uint32_t total = 0;
             unsigned char buffer[4096];
             int read = 0;
-            bool streamOk = true;
-            while ((read = esp_http_client_read(
+            bool streamOk = hashOk;
+            while (streamOk &&
+                   (read = esp_http_client_read(
                         client, reinterpret_cast<char *>(buffer),
                         sizeof(buffer))) > 0) {
-                if (total + read > artifact.sizeBytes ||
+                if (total + read > expectedSizeBytes ||
                     Update.write(buffer, read) != static_cast<std::size_t>(read)) {
                     streamOk = false;
                     error = "artifact write failed";
                     break;
                 }
-                mbedtls_sha256_update_ret(&sha, buffer, read);
+                if (mbedtls_sha256_update_ret(&sha, buffer, read) != 0) {
+                    hashOk = false;
+                    streamOk = false;
+                    break;
+                }
                 total += read;
                 if (installProgressHook != nullptr) {
-                    installProgressHook(total, artifact.sizeBytes);
+                    installProgressHook(total, expectedSizeBytes);
                 }
             }
             unsigned char digest[32] = {};
-            mbedtls_sha256_finish_ret(&sha, digest);
+            if (hashOk && mbedtls_sha256_finish_ret(&sha, digest) != 0) {
+                hashOk = false;
+            }
             mbedtls_sha256_free(&sha);
 
-            if (!streamOk || read < 0 || total != artifact.sizeBytes) {
+            if (!hashOk) {
+                error = "artifact SHA-256 could not be computed";
+                Update.abort();
+            } else if (!streamOk || read < 0 || total != expectedSizeBytes) {
                 if (error.isEmpty()) error = "artifact download was incomplete";
                 Update.abort();
-            } else if (sha256Hex(digest) != artifact.sha256) {
+            } else if (sha256Hex(digest) != expectedSha256) {
                 error = "artifact SHA-256 mismatch";
                 Update.abort();
             } else if (!Update.end(true)) {
@@ -189,28 +207,23 @@ inline bool installStreamedArtifact(const Artifact &artifact, int updateCommand,
     return success;
 }
 
-inline bool installApplicationAndFilesystem(const Decision &decision,
-                                            String &error) {
-    bool applicationInstalled = false;
-    for (std::size_t index = 0; index < decision.artifactCount; ++index) {
-        const Artifact &artifact = decision.artifacts[index];
-        if (artifact.role == "filesystem") {
-            if (!installStreamedArtifact(artifact, U_SPIFFS, error)) return false;
-        } else if (artifact.role == "application") {
-            if (!installStreamedArtifact(artifact, U_FLASH, error)) return false;
-            applicationInstalled = true;
-        } else if (isMetadataArtifactRole(artifact.role)) {
-            continue;
-        } else {
-            error = ("unsupported installable artifact role: " + artifact.role).c_str();
-            return false;
-        }
-    }
-    if (!applicationInstalled) {
-        error = "release has no application artifact";
+// Installs one image of an offer whose provenance verified
+// (provenance::stageUpdate). `signedSha256` and `signedSizeBytes` are the
+// values the signature vouches for, never the answer's: an offered image that
+// differs from them is refused before anything is downloaded, and the
+// download is checked against them.
+inline bool installSignedArtifact(const Artifact &artifact,
+                                  const std::string &signedSha256,
+                                  std::uint32_t signedSizeBytes,
+                                  int updateCommand, String &error) {
+    if (!isSha256(signedSha256) || signedSizeBytes == 0 ||
+        artifact.sha256 != signedSha256 ||
+        artifact.sizeBytes != signedSizeBytes) {
+        error = "image is not the signed image";
         return false;
     }
-    return true;
+    return streamVerifiedImage(artifact.url, signedSha256, signedSizeBytes,
+                               updateCommand, error);
 }
 
 }  // namespace firmware

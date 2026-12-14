@@ -29,6 +29,7 @@ class EncoderDial : public DisplayObject {
     int minValue = 0;
     int maxValue = 100;
     int *focusedIndex = nullptr;
+    String offAtMax;
     std::map<String, int> lastParameterValues;
     int lastFocusedIndex = -1;
     bool isFirstDraw =
@@ -73,6 +74,9 @@ class EncoderDial : public DisplayObject {
         int maxValue = 100;
         bool mapToLeftLed = false;   // Map active color to left LED (LED 0)
         bool mapToRightLed = false;  // Map active color to right LED (LED 2)
+        // Name of a parameter drawn as "Off" at maxValue: a limit that
+        // limits nothing there. Empty for none.
+        String offAtMax;
     };
 
     explicit EncoderDial(const Props &props)
@@ -83,6 +87,7 @@ class EncoderDial : public DisplayObject {
           mapToLeftLed(props.mapToLeftLed),
           mapToRightLed(props.mapToRightLed) {
         focusedIndex = props.focusedIndex;
+        offAtMax = props.offAtMax;
 
         minValue = props.minValue;
         maxValue = props.maxValue;
@@ -228,7 +233,10 @@ class EncoderDial : public DisplayObject {
                     displayValue = constrain((int)roundf(*(it->second)),
                                              minValue, maxValue);
                 }
-                String percentStr = String(displayValue);
+                String percentStr =
+                    (displayValue >= maxValue && label == offAtMax)
+                        ? String("Off")
+                        : String(displayValue);
 
                 // Measure label text bounds with classic font
                 tft.setFont(NULL);

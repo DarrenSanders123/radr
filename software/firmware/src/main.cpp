@@ -1,6 +1,7 @@
 #include "services/serialIdentity.h"
 #include <Arduino.h>
 #include "services/radHil.h"
+#include "services/hardwareHealth.h"
 
 #include <OneButton.h>
 #include <freertos/FreeRTOS.h>
@@ -26,6 +27,7 @@
 #include "services/wm.h"
 #include "state/remote.h"
 #include "tasks/update.h"
+#include "utils/psramTask.h"
 
 #if !defined(CONFIG_ESP_IPC_TASK_STACK_SIZE) || \
     CONFIG_ESP_IPC_TASK_STACK_SIZE < 2048
@@ -88,6 +90,7 @@ void setup() {
 
     ESP_LOGD(TAG, "PSRAM found: %d", psramFound());
     radHilStart();
+    hardwareHealthBoot();
 
     // init buttons
     leftShoulderBtn = OneButton(pins::BTN_L_SHOULDER, true, true);
@@ -117,7 +120,9 @@ void setup() {
     underRightBtn = OneButton(pins::BTN_UNDER_R, true, true);
     underRightBtn.attachClick([]() {
         setNotIdle("under_right_btn");
-        stateMachine->process_event(right_button_pressed());
+        right_button_pressed press;
+        press.byHand = true;
+        stateMachine->process_event(press);
     });
 
     initMemoryService();
@@ -142,7 +147,7 @@ void setup() {
     setupAnimatedIcons();
     setupIdleMonitor();
 
-    const BaseType_t buttonTaskCreated = xTaskCreatePinnedToCore(
+    const BaseType_t buttonTaskCreated = createInternalTask(
         [](void *pvParameters) {
             while (true) {
                 vTaskDelay(10);
@@ -151,17 +156,14 @@ void setup() {
                 underLeftBtn.tick();
                 underCenterBtn.tick();
                 underRightBtn.tick();
-                if (wmMutex != nullptr &&
-                    xSemaphoreTake(wmMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                    wm.process();
-                    xSemaphoreGive(wmMutex);
-                }
+                serviceSetupPortal();
             }
         },
         "buttonTask", 6 * configMINIMAL_STACK_SIZE, NULL,
         configMAX_PRIORITIES - 1, NULL, 0);
     if (buttonTaskCreated != pdPASS) {
         ESP_LOGE(TAG, "Could not create button task; buttons will not respond");
+        updateStatusText("Out of memory: buttonTask");
     }
 }
 

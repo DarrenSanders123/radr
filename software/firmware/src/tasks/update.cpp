@@ -26,6 +26,12 @@
 #define FIRMWARE_TRACK "main"
 #endif
 
+// The hardware this firmware is built for, as release provenance names it.
+// Every RADR is the same board, so its releases are signed for "default".
+#ifndef FIRMWARE_HARDWARE_VARIANT
+#define FIRMWARE_HARDWARE_VARIANT "default"
+#endif
+
 // Largest free internal block the HTTPS check needs once BLE is down.
 // Measured 2026-09-08: 32,756 B largest / 127 KB free -> check succeeds.
 // Override with -D RADR_OTA_MIN_LARGEST_BLOCK.
@@ -80,6 +86,26 @@ void showBootUpdateNotice(std::uint32_t done, std::uint32_t total) {
 constexpr const char *UPDATE_TAG = "UPDATE";
 firmware::Decision pendingDecision;
 bool decisionReady = false;
+// What the offer's verified signature vouches for. Set only by a check whose
+// offer passed provenance::stageUpdate; the installers download against it.
+firmware::SignedRelease pendingSignedRelease;
+
+#ifdef FLEET_SERVER
+firmware::SignedRelease fleetRelease(const firmware::Decision &decision) {
+    firmware::SignedRelease release;
+    for (std::size_t index = 0; index < decision.artifactCount; ++index) {
+        const firmware::Artifact &artifact = decision.artifacts[index];
+        if (artifact.role == "application") {
+            release.applicationSha256 = artifact.sha256;
+            release.applicationSizeBytes = artifact.sizeBytes;
+        } else if (artifact.role == "filesystem") {
+            release.filesystemSha256 = artifact.sha256;
+            release.filesystemSizeBytes = artifact.sizeBytes;
+        }
+    }
+    return release;
+}
+#endif
 
 std::string stableDeviceId() {
     char identifier[17] = {};
@@ -225,7 +251,6 @@ bool isUpdateAvailable() {
         return false;
     }
     firmware::provenance::observeCurrent(report, decision);
-    firmware::provenance::stageUpdate(report, decision);
     ESP_LOGI(UPDATE_TAG,
              "Resolver assigned track=%s update=%s target=%s next=%s",
              decision.assignedTrack.c_str(),
@@ -235,6 +260,27 @@ bool isUpdateAvailable() {
     if (!validateInstallPlan(decision, error)) {
         ESP_LOGE(UPDATE_TAG, "Invalid install plan: %s", error.c_str());
         updateFailureReason = "The update server sent an invalid plan.";
+        return false;
+    }
+    // Only a release whose signed provenance covers exactly this offer (its
+    // track, device type, hardware, version, build, kind, application and
+    // filesystem images) is ever installed. A refused offer is dropped and
+    // leaves pendingSignedRelease empty.
+#ifdef FLEET_SERVER
+    // Releases from the builder's own server carry no Research+Desire
+    // signature. Trust is TLS to that server plus each image's SHA-256 and
+    // size, which the installer still checks.
+    const firmware::UpdateRefusal refusal = firmware::UpdateRefusal::NONE;
+    pendingSignedRelease = fleetRelease(decision);
+#else
+    const firmware::UpdateRefusal refusal = firmware::provenance::stageUpdate(
+        report, decision, FIRMWARE_HARDWARE_VARIANT, pendingSignedRelease);
+#endif
+    if (refusal != firmware::UpdateRefusal::NONE) {
+        ESP_LOGW(UPDATE_TAG, "Refusing firmware update release=%s version=%s: %s",
+                 decision.releaseId.c_str(), decision.nextHopVersion.c_str(),
+                 firmware::describeUpdateRefusal(refusal));
+        updateFailureReason = "The update could not be verified.";
         return false;
     }
 
@@ -252,6 +298,7 @@ void updateTask(void *pvParameters) {
     isFilesystemUpdateAvailable = false;
     isSoftwareUpdateAvailable = false;
     decisionReady = false;
+    pendingSignedRelease = firmware::SignedRelease{};
     updateFailureReason = "";
 
     const BleShutdownResult ble = shutdownBleForNetwork();
@@ -283,8 +330,9 @@ void updateFilesystemTask(void *pvParameters) {
 
     LittleFS.end();
     String error;
-    const bool installed =
-        firmware::installStreamedArtifact(*artifact, U_SPIFFS, error);
+    const bool installed = firmware::installSignedArtifact(
+        *artifact, pendingSignedRelease.filesystemSha256,
+        pendingSignedRelease.filesystemSizeBytes, U_SPIFFS, error);
     if (!LittleFS.begin()) {
         ESP_LOGE(UPDATE_TAG, "Failed to remount LittleFS after update");
     }
@@ -310,7 +358,9 @@ void updateSoftwareTask(void *pvParameters) {
     }
 
     String error;
-    if (!firmware::installStreamedArtifact(*artifact, U_FLASH, error)) {
+    if (!firmware::installSignedArtifact(
+            *artifact, pendingSignedRelease.applicationSha256,
+            pendingSignedRelease.applicationSizeBytes, U_FLASH, error)) {
         ESP_LOGE(UPDATE_TAG, "Application update failed: %s", error.c_str());
         updateFailureReason = "The application update failed to install.";
         isSoftwareUpdateAvailable = false;
@@ -342,7 +392,6 @@ bool fleetInstallUpdateImpl(String &detail) {
         return false;
     }
     firmware::provenance::observeCurrent(report, decision);
-    firmware::provenance::stageUpdate(report, decision);
     if (!decision.shouldUpdate) {
         detail = "server offered no update for this remote";
         return false;
@@ -382,7 +431,8 @@ bool fleetInstallUpdateImpl(String &detail) {
         if (artifact.role == "filesystem") {
             LittleFS.end();
             const bool installed =
-                firmware::installStreamedArtifact(artifact, U_SPIFFS, error);
+                firmware::streamVerifiedImage(artifact.url, artifact.sha256,
+                                              artifact.sizeBytes, U_SPIFFS, error);
             if (!installed) {
                 LittleFS.begin();
                 detail = "registry install failed: " + error;
@@ -391,7 +441,8 @@ bool fleetInstallUpdateImpl(String &detail) {
             registryInstalled = true;
             vTaskDelay(pdMS_TO_TICKS(500));  // let the connection's memory settle
         } else {
-            if (!firmware::installStreamedArtifact(artifact, U_FLASH, error)) {
+            if (!firmware::streamVerifiedImage(artifact.url, artifact.sha256,
+                                              artifact.sizeBytes, U_FLASH, error)) {
                 if (registryInstalled) LittleFS.begin();
                 detail = "install-failed: " + error;
                 return false;

@@ -63,6 +63,15 @@ const TextPage streamingPage = {
     .leftButtonText = "Menu",
 };
 
+const TextPage bleConsentPage = {
+    .title = "Bluetooth Control",
+    .description =
+        "An app nearby asks to control this remote and the device it drives. "
+        "Allow it only if the app is yours.",
+    .leftButtonText = "Deny",
+    .rightButtonText = "Allow",
+};
+
 void drawPageTask(void *pvParameters) {
     TextPage *params = static_cast<TextPage *>(pvParameters);
 

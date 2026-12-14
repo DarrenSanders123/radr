@@ -4,6 +4,7 @@ Choose the part you are printing or troubleshooting.
 
 - [Remote Top](/radr/hardware/printed-parts/part-by-part/remote-top/)
 - [Remote Bottom](/radr/hardware/printed-parts/part-by-part/remote-bottom/)
+- [Battery Cover](/radr/hardware/printed-parts/part-by-part/battery-cover/)
 - [Remote Knob](/radr/hardware/printed-parts/part-by-part/remote-knob/)
 - [Buttons](/radr/hardware/printed-parts/part-by-part/buttons/)
 - [Power Switch](/radr/hardware/printed-parts/part-by-part/power-switch/)

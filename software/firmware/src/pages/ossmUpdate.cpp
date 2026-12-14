@@ -50,8 +50,8 @@ const TextPage ossmUpdateNonePage = {
 const TextPage ossmUpdateWifiPage = {
     .title = "WiFi Required",
     .description =
-        "Your OSSM needs WiFi to check for updates. Share this remote's "
-        "WiFi with it, then try again.",
+        "Your OSSM needs WiFi to check for updates. Share Wi-Fi sends this "
+        "remote's WiFi name and password to it. Then try again.",
     .leftButtonText = GO_BACK,
     .rightButtonText = "Share Wi-Fi",
 };
@@ -137,11 +137,11 @@ static void ossmReconnectTask(void *) {
         startScanWithTimeout(3000, nullptr);
         vTaskDelay(pdMS_TO_TICKS(3300));
         if (reconnectCancelled) break;
-        auto &found = getDiscoveredDevices();
+        const auto found = getDiscoveredDevices();
         int index = -1;
         for (size_t i = 0; i < found.size(); i++) {
             if (wanted.empty() ||
-                found[i].advertisedDevice->getAddress().toString() == wanted) {
+                found[i].advertisement.getAddress().toString() == wanted) {
                 index = static_cast<int>(i);
                 break;
             }
@@ -177,7 +177,9 @@ void startOssmReconnect() {
 
 void stopOssmReconnect() { reconnectCancelled = true; }
 
-static void ossmUpdateTask(void *) {
+// Runs the request; returns (so its strings are freed) before the task
+// deletes itself.
+static void ossmUpdateTaskSteps() {
     ESP_LOGW(UPDATE_TAG, "[MEM] request: internal free=%u largest=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL |
@@ -190,7 +192,6 @@ static void ossmUpdateTask(void *) {
         // never fired). Treat it as a disconnect so the RADR cleans up.
         updateStatusText("Lost the OSSM connection.");
         fireStateMachineOssmLinkLostEvent();
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -199,12 +200,15 @@ static void ossmUpdateTask(void *) {
 
     if (!pairingInfoHasWifi(pairingInfo)) {
         fireStateMachineOssmNoWifiEvent();
-        vTaskDelete(nullptr);
         return;
     }
 
     if (device != nullptr) device->onUpdate();
     followOssmFlow("update");
+}
+
+static void ossmUpdateTask(void *) {
+    ossmUpdateTaskSteps();
     vTaskDelete(nullptr);
 }
 

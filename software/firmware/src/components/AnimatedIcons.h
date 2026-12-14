@@ -16,6 +16,7 @@
 #include "constants/Sizes.h"
 #include "esp_bt.h"
 #include "pins.h"
+#include "services/bleControl.h"
 #include "services/coms.h"
 #include "services/display.h"
 #include "services/encoder.h"
@@ -217,6 +218,7 @@ class BLEStateIcon : public StateIcon {
     bool lastBleEnabled = false;
     bool lastScanning = false;
     int lastConnections = -1;
+    bool lastControlled = false;
 
   public:
     BLEStateIcon(int16_t x, int16_t y) : StateIcon(x, y) {}
@@ -226,6 +228,7 @@ class BLEStateIcon : public StateIcon {
         lastBleEnabled = false;
         lastScanning = false;
         lastConnections = -1;
+        lastControlled = false;
     }
 
     const unsigned char *getFrame() override {
@@ -233,21 +236,30 @@ class BLEStateIcon : public StateIcon {
                                   ESP_BT_CONTROLLER_STATUS_ENABLED);
         bool currentScanning = NimBLEDevice::getScan()->isScanning();
         int currentConnections = NimBLEDevice::getConnectedClients().size();
+        // An app the person allowed is controlling the remote.
+        bool currentControlled = bleControlApproved();
 
         // Only update if BLE state actually changed
         if (currentBleEnabled == lastBleEnabled &&
             currentScanning == lastScanning &&
-            currentConnections == lastConnections) {
+            currentConnections == lastConnections &&
+            currentControlled == lastControlled) {
             return lastFrame;  // Return cached frame to prevent redraw
         }
 
         lastBleEnabled = currentBleEnabled;
         lastScanning = currentScanning;
         lastConnections = currentConnections;
+        lastControlled = currentControlled;
 
         if (!currentBleEnabled) {
             color = Colors::white;
             return researchAndDesireBluetoothOff;
+        }
+
+        if (currentControlled) {
+            color = Colors::yellow;
+            return researchAndDesireBluetoothSignal;
         }
 
         // Nimble isScanning?

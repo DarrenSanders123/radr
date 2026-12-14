@@ -27,6 +27,7 @@
 #include "pages/controller.h"
 #include "pages/menus.h"
 #include "devices/researchAndDesire/ossm/ossm_state.h"
+#include "pages/linkPairing.h"
 #include "pages/ossmSettings.h"
 #include "pages/ossmUpdate.h"
 #include "pages/pairing.h"
@@ -34,10 +35,13 @@
 #include "tasks/update.h"
 #include "utils/psramTask.h"
 #include "services/leftEncoderMonitor.h"
+#include "pages/blePairingPage.h"
+#include "services/bleControl.h"
+#include "services/blePairing.h"
 
 // Forward declarations to avoid circular dependencies
 struct DiscoveredDevice;
-std::vector<DiscoveredDevice> &getDiscoveredDevices();
+std::vector<DiscoveredDevice> getDiscoveredDevices();
 void clearDiscoveredDevices();
 void connectToDiscoveredDevice(int index);
 bool startScanWithTimeout(int timeoutMs, void (*onComplete)());
@@ -46,6 +50,8 @@ void onScanComplete();
 // Defined in remote.cpp — breaks circular dependency with stateMachine type
 void fireStateMachineDoneEvent();
 void fireStateMachineTaskFailedEvent();
+void fireStateMachineConnectedErrorEvent();
+void fireStateMachineNoDeviceEvent();
 
 namespace actions {
 
@@ -85,8 +91,17 @@ namespace actions {
         }
 
         if (device != nullptr) {
-            delete device;  // Properly calls destructor AND frees memory
+            // The controller and menu tasks run on the other core and draw
+            // the device's display objects and menu. Deleting the device
+            // under them was a use-after-free that rebooted the RADR when the
+            // OSSM went away while the control screen was open.
+            stopMenuTask();
+            stopControllerTask();
+            // The connection task may still be using it; destroy() leaves
+            // the delete to that task then.
+            Device *leaving = device;
             device = nullptr;
+            Device::destroy(leaving);
         }
 
         // and then stop scanning.
@@ -100,6 +115,23 @@ namespace actions {
 
     inline auto disconnect = []() { disconnectImpl(false); };
 
+    // Bluetooth control prompt (services/bleControl.h).
+    inline auto allowBleControl = []() { allowBleControlFromPrompt(); };
+    inline auto declineBleControl = []() { declineBleControlFromPrompt(); };
+    inline auto startBleConsentTimer = []() { startBleConsentTimeout(); };
+    inline auto cancelBleConsentTimer = []() { cancelBleConsentTimeout(); };
+
+    // Settings > Bluetooth Pairing and Forget Bluetooth
+    // (services/blePairing.h). The page opens the pairing window; leaving it
+    // closes the window.
+    inline auto openBlePairing = []() {
+        openBlePairingWindow();
+        drawBlePairingPage();
+    };
+    inline auto closeBlePairing = []() { closeBlePairingWindow(); };
+    inline auto drawBlePairing = []() { drawBlePairingPage(); };
+    inline auto forgetBlePairings = []() { drawBleForgetResult(forgetBleDevices()); };
+
     inline auto drawPage = [](const TextPage &page) {
         // Capture reference to static const object - safe since it lives in
         // flash memory
@@ -111,7 +143,24 @@ namespace actions {
         };
     };
 
+    // An OSSM with a force limit keeps that dial while it streams; any other
+    // device shows the plain streaming page.
+    inline auto drawStreaming = []() {
+        if (device != nullptr && device->hasForceLimit()) {
+            startControllerTask(device);
+            return;
+        }
+        drawPage(streamingPage)();
+    };
+
     inline auto drawControl = []() {
+        // No device: the controller task would read through a null pointer.
+        // Leave the control screen the way a lost link does.
+        if (device == nullptr) {
+            fireStateMachineNoDeviceEvent();
+            return;
+        }
+
         // Safety-critical: Ensure left encoder monitoring is active if the
         // device needs it
         if (device != nullptr &&
@@ -209,8 +258,7 @@ namespace actions {
         if (device != nullptr && device->isConnected) {
             device->onMenuOpen();  // OSSM → menu.idle
             activeTab = 0;         // OSSM tab
-            activeMenu = &ossmMenu;
-            activeMenuCount = numOssmMenu;
+            selectOssmMenu();
         } else {
             activeTab = 1;  // RADR tab
             activeMenu = &mainMenu;
@@ -221,6 +269,17 @@ namespace actions {
         drawMenuWithTabs();
     };
 
+    // A link lost while the main menu shows. disconnect stops the menu task
+    // and deletes the device, so the menu is drawn again: left as it was, it
+    // no longer scrolled and still offered the OSSM's modes, and picking one
+    // opened the control screen with no device (a null pointer read in the
+    // controller task).
+    inline auto disconnectFromMainMenu = []() {
+        const bool hadDevice = device != nullptr;
+        disconnectImpl(false);
+        if (hadDevice) drawMainMenu();
+    };
+
     inline auto sendOssmRestart = []() {
         if (device == nullptr) return;
         device->onRestart();
@@ -229,6 +288,23 @@ namespace actions {
     // Quiet disconnect: cleanup without buzzer/LED (used during expected
     // restart flow where we don't want to alarm the user)
     inline auto disconnectQuiet = []() { disconnectImpl(true); };
+
+    // Pairing the remote with a peripheral by code (pages/linkPairing.h).
+    // Pair was pressed: the device connects again and pairs this time.
+    inline auto startLinkPairing = []() {
+        if (device == nullptr || !device->reconnectToPair()) {
+            fireStateMachineConnectedErrorEvent();
+        }
+    };
+    inline auto enterLinkCode = []() { linkCode::enter(); };
+    inline auto leaveLinkCode = []() { linkCode::leave(); };
+    inline auto nextLinkDigit = []() { linkCode::next(); };
+    inline auto previousLinkDigit = []() { linkCode::back(); };
+    inline auto submitLinkCode = []() {
+        // A code nobody asks for any more: the connection task reports the
+        // attempt as failed, which leads back to the pairing page.
+        if (!linkCode::submit()) ESP_LOGW("LINK_PAIRING", "Code not sent");
+    };
 
     inline TimerHandle_t ossmRestartTimer = nullptr;
 
@@ -374,16 +450,23 @@ namespace actions {
 
     inline auto sendOssmInstall = []() { confirmOssmInstall(); };
 
-    // Sends this remote's Wi-Fi credentials to the OSSM over BLE (no-op when
-    // the remote itself is offline or the OSSM already has Wi-Fi).
+    // Sends this remote's Wi-Fi name and password to the OSSM over BLE (no-op
+    // when the remote itself is offline or the OSSM already has Wi-Fi). Only
+    // the Share Wi-Fi button on the WiFi Required pages leads here, pressed
+    // on the remote itself (pressedByHand); nothing shares on its own.
     inline auto shareOssmWifi = []() {
         if (device == nullptr) return;
-        device->onWiFiConnected();
+        device->shareWiFi();
     };
 
     inline auto sendStrokeEngine = []() {
         if (device == nullptr) return;
         device->enterStrokeEngineMode();
+    };
+
+    inline auto sendWarmUp = []() {
+        if (device == nullptr) return;
+        device->enterWarmUpMode();
     };
 
     inline auto sendSimplePenetration = []() {
@@ -412,6 +495,22 @@ namespace actions {
 
     inline auto espSilentRestart = []() { esp_restart(); };
 
+    // The Wi-Fi setup page: a new password for each portal, shown in the text
+    // and in the QR code that joins the setup network.
+    inline TextPage wifiSetupPage = {.title = WIFI_SETTINGS_TITLE,
+                                     .leftButtonText = GO_BACK};
+
+    inline auto drawWifiSetupPage = []() {
+        prepareSetupPortal();
+        wifiSetupPage.description =
+            String(WIFI_SETTINGS_DESCRIPTION) + setupPortalPassword();
+        wifiSetupPage.qrValue = setupPortalQrValue();
+        clearPage();
+        createPsramTask(drawPageTask, "drawPageTask",
+                        5 * configMINIMAL_STACK_SIZE, &wifiSetupPage, 5, NULL,
+                        1);
+    };
+
     inline auto startWiFiPortal = []() {
         // Give a second for any pending MQTT messages to be sent before
         // disconnecting WiFi Otherwise we lose this state_change message until
@@ -421,29 +520,10 @@ namespace actions {
         // disconnect from the network
         WiFi.disconnect(true);
 
-        if (wmMutex != nullptr &&
-            xSemaphoreTake(wmMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            wm.setConfigPortalBlocking(false);
-            wm.setConnectTimeout(30);
-            wm.setConnectRetries(5);
-            wm.setEnableConfigPortal(true);
-            wm.setCleanConnect(true);
-            wm.startConfigPortal("RADR Setup");
-            xSemaphoreGive(wmMutex);
-        }
-
-        // if the wifi is not currently connected then make a small task the
-        // looks for the wifi connection and sends an event.
+        startSetupPortal();
     };
 
-    inline auto stopWiFiPortal = []() {
-        if (wmMutex != nullptr &&
-            xSemaphoreTake(wmMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            wm.setConfigPortalBlocking(true);
-            wm.stopConfigPortal();
-            xSemaphoreGive(wmMutex);
-        }
-    };
+    inline auto stopWiFiPortal = []() { stopSetupPortal(); };
 
     inline auto enterDeepSleep = []() {
         // Disconnect from any connected devices first

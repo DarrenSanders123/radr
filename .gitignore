@@ -16,3 +16,5 @@ captures/
 
 # Local fleet build settings (server address and key)
 software/firmware/fleet.env
+# Supabase CLI link state (project and organization names); never tracked
+supabase/.temp/

@@ -85,6 +85,13 @@ Commands are JSON files dropped into its `cmd` folder:
 ]}
 ```
 
+RADR asks "Allow Bluetooth control?" on its screen before the session can
+drive it (see `developer-docs/docs/communication/ble.md`): until a person
+presses Allow, every command except reads is answered with
+`consent_required`. Open RADR's main menu with the screen awake, send a
+command, and have someone press Allow; the approval lasts until the session
+releases its lease or disconnects.
+
 The order of RADR's device list changes from scan to scan, and the rig's OSSM
 is in it. Look at the screen (`rig/snapshot.py <name>` saves a live camera
 frame) before choosing an index, so that a test never connects to the OSSM.

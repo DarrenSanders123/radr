@@ -3,7 +3,9 @@
 #include <Arduino.h>
 #include <atomic>
 #include "constants/Version.h"
+#include "factoryId.h"
 #include "serialIdentityProtocol.h"
+#include "utils/psramTask.h"
 #ifdef FLEET_SERVER
 #include "services/fleet/fleet.h"
 #endif
@@ -33,7 +35,7 @@ void announce() {
              unsigned((mac >> 24) & 255), unsigned((mac >> 32) & 255), unsigned((mac >> 40) & 255));
     const serialIdentity::Info info{RAD_ID_PRODUCT, RAD_ID_MODEL, VERSION, FIRMWARE_TRACK,
         FIRMWARE_BUILD_SHA, deviceId, RAD_ID_FLASH_BYTES, RAD_ID_PSRAM_BYTES,
-        ESP.getFlashChipSize(), ESP.getPsramSize()};
+        ESP.getFlashChipSize(), ESP.getPsramSize(), factoryIdText()};
     char frame[640];
     const size_t size = serialIdentity::format(frame, sizeof(frame), info);
     if (size) Serial.write(reinterpret_cast<const uint8_t*>(frame), size);
@@ -93,12 +95,15 @@ void configureSerialIdentityUsb() {
 
 void startSerialIdentity() {
     if (identityTask) return;
+    // Read the eFuse record here, in setup(), before any report needs it.
+    loadFactoryId();
 #ifdef VERSIONDEV
     constexpr uint32_t stackBytes = 6144; // Includes development screen encoding.
 #else
     constexpr uint32_t stackBytes = 3072;
 #endif
-    if (xTaskCreate(console, "serialIdentity", stackBytes, nullptr, 1, &identityTask) != pdPASS)
+    if (createInternalTask(console, "serialIdentity", stackBytes, nullptr, 1,
+                           &identityTask, tskNO_AFFINITY) != pdPASS)
         Serial.println("RAD_ID_ERROR console_task");
 }
 

@@ -20,18 +20,54 @@ struct ossm_remote_state {
 
             "device_search"_s + on_entry<_> / (drawPage(deviceSearchPage), search, []() { setLed(LEDColors::logoBlue, 255, 1500); }),
             "device_search"_s + event<devices_found_event> = "device_list"_s,
-            "device_search"_s + event<connected_event> = "device_draw_control"_s,
+            "device_search"_s + event<connected_event>[isCurrentConnection] = "device_draw_control"_s,
             "device_search"_s + event<left_button_pressed> / disconnect = "main_menu"_s,
 
             "device_list"_s + on_entry<_> / drawDeviceList,
             "device_list"_s + event<right_button_pressed> / selectDevice = "device_connecting"_s,
             "device_list"_s + event<middle_button_pressed> / clearDeviceList = "device_search"_s,
             "device_list"_s + event<left_button_pressed> / (disconnect, clearDeviceList) = "main_menu"_s,
+            "device_list"_s + event<ble_consent_requested> / clearDeviceList = "ble_consent"_s,
 
             "device_connecting"_s + on_entry<_> / drawPage(deviceConnectingPage),
-            "device_connecting"_s + event<connected_event> = "device_draw_control"_s,
-            "device_connecting"_s + event<connected_error_event> = "device_list"_s,
+            "device_connecting"_s + event<connected_event>[isCurrentConnection] = "device_draw_control"_s,
+            "device_connecting"_s + event<connected_error_event> / disconnectQuiet = "device_list"_s,
+            "device_connecting"_s + event<disconnected_event> / disconnect = "device_list"_s,
             "device_connecting"_s + event<left_button_pressed> / disconnect = "device_list"_s,
+            "device_connecting"_s + event<link_pairing_needed_event>[isCurrentPairingRequest && isPairingRetry] / drawPage(ossmLinkPairRetryPage) = "ossm_link_pair"_s,
+            "device_connecting"_s + event<link_pairing_needed_event>[isCurrentPairingRequest] / drawPage(ossmLinkPairPage) = "ossm_link_pair"_s,
+            "device_connecting"_s + event<passkey_requested_event> = "ossm_link_code"_s,
+
+            // Pairing the remote with an OSSM by code (OSSM in RAD BLE Paired
+            // mode, Device::secureLink). The link is dropped while the person
+            // opens Bluetooth pairing on the OSSM; Pair connects again and the
+            // OSSM shows a code, typed here. Pair and every code digit take
+            // only a press of the remote's own button.
+            "ossm_link_pair"_s + event<right_button_pressed>[pressedByHand] / startLinkPairing = "ossm_link_connecting"_s,
+            "ossm_link_pair"_s + event<left_button_pressed> / disconnect = "device_list"_s,
+
+            "ossm_link_connecting"_s + on_entry<_> / drawPage(ossmLinkConnectingPage),
+            "ossm_link_connecting"_s + event<passkey_requested_event> = "ossm_link_code"_s,
+            "ossm_link_connecting"_s + event<connected_event>[isCurrentConnection] = "device_draw_control"_s,
+            "ossm_link_connecting"_s + event<link_pairing_needed_event>[isCurrentPairingRequest] / drawPage(ossmLinkPairRetryPage) = "ossm_link_pair"_s,
+            "ossm_link_connecting"_s + event<connected_error_event> / disconnectQuiet = "device_list"_s,
+            "ossm_link_connecting"_s + event<left_button_pressed> / disconnect = "device_list"_s,
+
+            "ossm_link_code"_s + on_entry<_> / enterLinkCode,
+            "ossm_link_code"_s + event<right_button_pressed>[pressedByHand && linkCodeOnLastDigit] / submitLinkCode = "ossm_link_checking"_s,
+            "ossm_link_code"_s + event<right_button_pressed>[pressedByHand] / nextLinkDigit,
+            "ossm_link_code"_s + event<left_button_pressed>[linkCodeOnFirstDigit] / disconnect = "device_list"_s,
+            "ossm_link_code"_s + event<left_button_pressed> / previousLinkDigit,
+            "ossm_link_code"_s + event<connected_event>[isCurrentConnection] = "device_draw_control"_s,
+            "ossm_link_code"_s + event<link_pairing_needed_event>[isCurrentPairingRequest] / drawPage(ossmLinkPairRetryPage) = "ossm_link_pair"_s,
+            "ossm_link_code"_s + event<connected_error_event> / disconnectQuiet = "device_list"_s,
+            "ossm_link_code"_s + boost::sml::on_exit<_> / leaveLinkCode,
+
+            "ossm_link_checking"_s + on_entry<_> / drawPage(ossmLinkCheckingPage),
+            "ossm_link_checking"_s + event<connected_event>[isCurrentConnection] = "device_draw_control"_s,
+            "ossm_link_checking"_s + event<link_pairing_needed_event>[isCurrentPairingRequest] / drawPage(ossmLinkPairRetryPage) = "ossm_link_pair"_s,
+            "ossm_link_checking"_s + event<connected_error_event> / disconnectQuiet = "device_list"_s,
+            "ossm_link_checking"_s + event<left_button_pressed> / disconnect = "device_list"_s,
 
             "main_menu"_s + on_entry<_> / drawMainMenu,
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::DEVICE_SEARCH)] = "device_search"_s,
@@ -39,6 +75,7 @@ struct ossm_remote_state {
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::DEEP_SLEEP)] = "deep_sleep"_s,
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::RESTART)] = "restart"_s,
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::OSSM_STROKE_ENGINE)] / sendStrokeEngine = "device_draw_control"_s,
+            "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::OSSM_WARM_UP)] / sendWarmUp = "device_draw_control"_s,
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::OSSM_SIMPLE_PENETRATION)] / sendSimplePenetration = "simple_penetration_control"_s,
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::OSSM_STREAMING)] / sendStreaming = "streaming_screen"_s,
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::OSSM_HELP)] = "ossm_help"_s,
@@ -47,20 +84,52 @@ struct ossm_remote_state {
             "main_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::OSSM_UPDATE)] = "ossm_update_check"_s,
             "main_menu"_s + event<left_button_pressed>[isConnected && isSimplePenetrationMode] / start = "simple_penetration_control"_s,
             "main_menu"_s + event<left_button_pressed>[isConnected] / start = "device_draw_control"_s,
-            "main_menu"_s + event<connected_event> / start = "device_draw_control"_s,
-            "main_menu"_s + event<disconnected_event> / disconnect,
+            "main_menu"_s + event<connected_event>[isCurrentConnection] / start = "device_draw_control"_s,
+            "main_menu"_s + event<disconnected_event> / disconnectFromMainMenu,
+            "main_menu"_s + event<ble_consent_requested> = "ble_consent"_s,
 
 
             "settings_menu"_s + on_entry<_> / drawSettingsMenu,
             "settings_menu"_s + event<left_button_pressed> = "main_menu"_s,
             "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::BACK)] = "main_menu"_s,
-            "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::WIFI_SETTINGS)] = "wmConfig"_s,
+            // The Wi-Fi setup portal opens only on a press of the remote's own button.
+            "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::WIFI_SETTINGS) && pressedByHand] = "wmConfig"_s,
 #ifdef FLEET_SERVER
             "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::DASHBOARD)] = "dashboard"_s,
 #endif
             "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::UPDATE) && isOnline<>] = "update"_s,
-            "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::UPDATE)] = "update.wifi"_s,
+            "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::UPDATE) && pressedByHand] = "update.wifi"_s,
             "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::RESTART)] = "restart"_s,
+            "settings_menu"_s + event<ble_consent_requested> = "ble_consent"_s,
+            // Pairing a phone or computer (services/blePairing.h). Both pages open
+            // only on a press of the remote's own button, never from Bluetooth.
+            "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::BLE_PAIRING) && pressedByHand] = "ble_pairing"_s,
+            "settings_menu"_s + event<right_button_pressed>[isOption<>(MenuItemE::BLE_FORGET) && pressedByHand] = "ble_forget"_s,
+
+            // The pairing window is open while this page shows (two minutes at
+            // most); the page shows the code to type, and leaving it closes it.
+            "ble_pairing"_s + on_entry<_> / openBlePairing,
+            "ble_pairing"_s + event<ble_pairing_changed> / drawBlePairing,
+            "ble_pairing"_s + event<right_button_pressed>[isBlePairingClosed && pressedByHand] / openBlePairing,
+            "ble_pairing"_s + event<left_button_pressed> = "settings_menu"_s,
+            "ble_pairing"_s + boost::sml::on_exit<_> / closeBlePairing,
+
+            "ble_forget"_s + on_entry<_> / drawPage(bleForgetPage),
+            "ble_forget"_s + event<right_button_pressed>[pressedByHand] / forgetBlePairings = "ble_forget_done"_s,
+            "ble_forget"_s + event<left_button_pressed> = "settings_menu"_s,
+            "ble_forget_done"_s + event<left_button_pressed> = "settings_menu"_s,
+
+            // A Bluetooth app asked to control the remote (services/bleControl.h).
+            // Only the screens above open this prompt, never a session or a job.
+            // Allow takes only a press of the remote's own button (pressedByHand)
+            // and ignores presses in the prompt's first second; anything else
+            // (Deny, 20 s without an answer, the app's lease ending) refuses.
+            "ble_consent"_s + on_entry<_> / (drawPage(bleConsentPage), startBleConsentTimer),
+            "ble_consent"_s + event<right_button_pressed>[isBleConsentArmed && pressedByHand] / allowBleControl = "main_menu"_s,
+            "ble_consent"_s + event<left_button_pressed> / declineBleControl = "main_menu"_s,
+            "ble_consent"_s + event<ble_consent_closed> / declineBleControl = "main_menu"_s,
+            "ble_consent"_s + event<disconnected_event> / (declineBleControl, disconnect) = "main_menu"_s,
+            "ble_consent"_s + boost::sml::on_exit<_> / cancelBleConsentTimer,
 
 
 
@@ -105,14 +174,16 @@ struct ossm_remote_state {
             "update.failed"_s + boost::sml::on_exit<_> / cancelAutoRestart,
 
             
-            "update.wifi"_s + on_entry<_> / (drawPage(wifiSettingsPage), startWiFiPortal),
+            "update.wifi"_s + on_entry<_> / (drawWifiSetupPage, startWiFiPortal),
             "update.wifi"_s + event<left_button_pressed> = "settings_menu"_s,
             "update.wifi"_s + event<wifi_connected>  = "update"_s,
+            "update.wifi"_s + event<wifi_portal_closed> = "settings_menu"_s,
             "update.wifi"_s + boost::sml::on_exit<_> / stopWiFiPortal,
 
-            "wmConfig"_s + on_entry<_> / (drawPage(wifiSettingsPage), startWiFiPortal),
+            "wmConfig"_s + on_entry<_> / (drawWifiSetupPage, startWiFiPortal),
             "wmConfig"_s + event<left_button_pressed> = "settings_menu"_s,
             "wmConfig"_s + event<wifi_connected> / drawPage(wifiConnectedPage),
+            "wmConfig"_s + event<wifi_portal_closed> = "settings_menu"_s,
             "wmConfig"_s + boost::sml::on_exit<_> / stopWiFiPortal,
 
             "main_menu"_s + event<ossm_state_event>[ossmUpdateRunning<>] = "ossm_update_updating"_s,
@@ -190,7 +261,7 @@ struct ossm_remote_state {
             "ossm_settings_saving"_s + event<disconnected_event> / disconnect = "main_menu"_s,
 
             // Streaming Screen
-            "streaming_screen"_s + on_entry<_> / drawPage(streamingPage),
+            "streaming_screen"_s + on_entry<_> / drawStreaming,
             "streaming_screen"_s + event<left_button_pressed> = "main_menu"_s,
             "streaming_screen"_s + event<disconnected_event> / disconnect = "main_menu"_s,
 
@@ -218,7 +289,8 @@ struct ossm_remote_state {
             "ossm_pairing"_s + event<ossm_state_event>[ossmPairingDone<>] = "ossm_pairing_success"_s,
             "ossm_pairing"_s + event<ossm_state_event>[ossmPairingFailed<>] / drawOssmPairingFailed = "ossm_pairing_failed"_s,
             "ossm_pairing"_s + event<ossm_state_event>[ossmPairingCodeReady<>] / drawOssmPairingCode = "ossm_pairing_code"_s,
-            "ossm_pairing"_s + event<ossm_no_wifi_event> = "ossm_pairing_wifi"_s,
+            "ossm_pairing"_s + event<ossm_no_wifi_event>[canShareDeviceWifi] = "ossm_pairing_wifi"_s,
+            "ossm_pairing"_s + event<ossm_no_wifi_event> = "ossm_wifi_on_ossm"_s,
             "ossm_pairing"_s + event<ossm_unsupported_event> = "ossm_unsupported"_s,
             "ossm_pairing"_s + event<task_failed_event> / drawOssmPairingOutOfMemory = "ossm_pairing_failed"_s,
             "ossm_pairing"_s + event<left_button_pressed> = "main_menu"_s,
@@ -240,8 +312,14 @@ struct ossm_remote_state {
 
             "ossm_pairing_wifi"_s + on_entry<_> / drawPage(ossmPairingWifiPage),
             "ossm_pairing_wifi"_s + event<left_button_pressed> = "main_menu"_s,
-            "ossm_pairing_wifi"_s + event<right_button_pressed> / shareOssmWifi = "main_menu"_s,
+            "ossm_pairing_wifi"_s + event<right_button_pressed>[pressedByHand && canShareDeviceWifi] / shareOssmWifi = "main_menu"_s,
             "ossm_pairing_wifi"_s + event<disconnected_event> / disconnect = "main_menu"_s,
+
+            // The OSSM needs Wi-Fi but is not paired with the remote by code
+            // (older, open firmware): it never gets the remote's password.
+            "ossm_wifi_on_ossm"_s + on_entry<_> / drawPage(ossmWifiOnOssmPage),
+            "ossm_wifi_on_ossm"_s + event<left_button_pressed> = "main_menu"_s,
+            "ossm_wifi_on_ossm"_s + event<disconnected_event> / disconnect = "main_menu"_s,
 
             // OSSM firmware predates go:pairing / go:update
             "ossm_unsupported"_s + on_entry<_> / drawPage(ossmUnsupportedPage),
@@ -256,7 +334,8 @@ struct ossm_remote_state {
             "ossm_update_check"_s + event<ossm_state_event>[ossmInState<>("update.available")] / drawOssmUpdateAvailable = "ossm_update_available"_s,
             "ossm_update_check"_s + event<ossm_state_event>[ossmInState<>("update.installing")] = "ossm_update_updating"_s,
             "ossm_update_check"_s + event<ossm_state_event>[ossmInState<>("update.failed")] / drawOssmUpdateFailed = "ossm_update_failed"_s,
-            "ossm_update_check"_s + event<ossm_no_wifi_event> = "ossm_update_wifi"_s,
+            "ossm_update_check"_s + event<ossm_no_wifi_event>[canShareDeviceWifi] = "ossm_update_wifi"_s,
+            "ossm_update_check"_s + event<ossm_no_wifi_event> = "ossm_wifi_on_ossm"_s,
 #ifdef FLEET_SERVER
             // The machine did not take part (too old, or on its error screen):
             // ask the dashboard to update it instead.
@@ -312,7 +391,7 @@ struct ossm_remote_state {
 
             "ossm_update_wifi"_s + on_entry<_> / drawPage(ossmUpdateWifiPage),
             "ossm_update_wifi"_s + event<left_button_pressed> = "main_menu"_s,
-            "ossm_update_wifi"_s + event<right_button_pressed> / shareOssmWifi = "main_menu"_s,
+            "ossm_update_wifi"_s + event<right_button_pressed>[pressedByHand && canShareDeviceWifi] / shareOssmWifi = "main_menu"_s,
             "ossm_update_wifi"_s + event<disconnected_event> / disconnect = "main_menu"_s,
 
             "restart"_s + on_entry<_> / espRestart,

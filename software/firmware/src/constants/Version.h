@@ -1,9 +1,9 @@
 #ifndef RADR_VERSION_H
 #define RADR_VERSION_H
 
-#define VERSION "1.0.74"
+#define VERSION "1.0.81"
 #define MAJOR_VERSION 1
 #define MINOR_VERSION 0
-#define PATCH_VERSION 74
+#define PATCH_VERSION 81
 
 #endif  // RADR_VERSION_H

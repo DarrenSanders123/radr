@@ -36,7 +36,7 @@ jobs:
   build:
     # Only in a fork that has been set up for it; never in upstream itself.
     if: vars.FLEET_SERVER != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -53,8 +53,14 @@ jobs:
           before=$(git rev-parse HEAD)
           git fetch --no-tags "$UPSTREAM" "$UPSTREAM_BRANCH"
           echo "upstream_sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
-          if ! git merge --no-edit FETCH_HEAD; then
-            files=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+          # Merge without committing, so this fork keeps its own workflows:
+          # upstream's need upstream's secrets and would only fail here.
+          git merge --no-commit --no-ff FETCH_HEAD || git rev-parse -q --verify MERGE_HEAD
+          git rm -rq --cached --ignore-unmatch .github/workflows
+          rm -rf .github/workflows
+          git checkout "$before" -- .github/workflows
+          files=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+          if [ -n "$files" ]; then
             git merge --abort
             gh issue create \
               --title "Fleet remote firmware: upstream no longer merges cleanly" \
@@ -64,6 +70,9 @@ jobs:
 
           Nothing was published. Merge upstream into \`fleet\` by hand, resolve these files and push." || true
             exit 1
+          fi
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git commit --no-edit
           fi
           if [ "$(git rev-parse HEAD)" = "$before" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"

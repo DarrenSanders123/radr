@@ -7,7 +7,6 @@
 
 #include <ArduinoJson.h>
 #include <LittleFS.h>
-#include <regex>
 
 /// @brief Allocator for the large Buttplug registry and protocol documents.
 ///
@@ -32,6 +31,7 @@ bool validateConfigStructure(const JsonDocument& configDoc,
                              const String& filename);
 
 /// @brief Checks if a device name matches any pattern in the names array
+///        ('*' for any run of characters, see nameMatch.h)
 /// @param deviceName The device name to match
 /// @param names The array of name patterns to check against
 /// @return true if a match is found, false otherwise

@@ -1,6 +1,7 @@
 #include "utils.h"
 
 #include "esp_log.h"
+#include "nameMatch.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -103,20 +104,16 @@ bool validateConfigStructure(const JsonDocument& configDoc,
 /// @param names The array of name patterns to check against
 /// @return true if a match is found, false otherwise
 bool matchesDeviceName(const String& deviceName, const JsonArrayConst& names) {
-    for (JsonString name : names) {
-        String nameString = String(name.c_str());
-        nameString.replace("*", ".*");
+    for (JsonVariantConst name : names) {
+        if (!name.is<const char*>()) continue;
+        const char* pattern = name.as<const char*>();
+        if (!buttplug::isNamePattern(pattern)) continue;
 
-        String regexPattern = "^" + nameString + "$";
-        std::regex re(regexPattern.c_str());
-
-        if (std::regex_match(deviceName.c_str(), re)) {
+        if (buttplug::matchesNamePattern(pattern, deviceName.c_str())) {
             ESP_LOGI("BUTTPLUGIO", "Pattern matched advertised device: %s",
-                     name.c_str());
-            vTaskDelay(1);
+                     pattern);
             return true;
         }
-        vTaskDelay(1);
     }
     return false;
 }

@@ -1,45 +1,56 @@
 #ifndef SOFTWARE_RECUSIVEMUTEX_H
 #define SOFTWARE_RECUSIVEMUTEX_H
 
+#include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <boost/sml.hpp>
 
+#include "waitingLock.h"
+
 /**
- * @brief ESP32RecursiveMutex class provides a recursive mutex functionality
- * using FreeRTOS primitives. It mimics the behavior of std::recursive_mutex.
+ * FreeRTOS primitives for the state machine's lock
+ * (sml::thread_safe<ESP32RecursiveMutex> in state/remote.h).
  *
- * This is primarily used to make the OSSMState machine thread safe.
+ * An event is never processed without the lock: lock() waits for as long as
+ * another task holds it and logs who holds it every five seconds. Waiting
+ * without a limit is safe because the NimBLE host task never processes an
+ * event itself (its callbacks hand events to the timer task with
+ * xTimerPendFunctionCall), and no state machine action waits without a limit
+ * for a task that processes events.
  */
-class ESP32RecursiveMutex
-{
-public:
-  // Constructor: Creates a new recursive mutex
-  ESP32RecursiveMutex() { mutex = xSemaphoreCreateRecursiveMutex(); }
+struct FreeRtosRecursiveMutexPort {
+    using Handle = SemaphoreHandle_t;
 
-  // Destructor: Deletes the recursive mutex
-  ~ESP32RecursiveMutex() { vSemaphoreDelete(mutex); }
+    static Handle create() { return xSemaphoreCreateRecursiveMutex(); }
 
-  // Locks the mutex. If the mutex is already locked by the same task,
-  // the function will return immediately instead of blocking.
-  void lock() { xSemaphoreTakeRecursive(mutex, portTICK_PERIOD_MS * 1000); }
+    static void destroy(Handle mutex) {
+        if (mutex != nullptr) vSemaphoreDelete(mutex);
+    }
 
-  // Unlocks the mutex.
-  void unlock() { xSemaphoreGiveRecursive(mutex); }
+    static bool take(Handle mutex, uint32_t waitMs) {
+        return xSemaphoreTakeRecursive(mutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+    }
 
-  // Tries to lock the mutex. If the mutex is not available, the function
-  // will return immediately with 'false'. If the mutex is available,
-  // the function will lock the mutex and return 'true'.
-  bool try_lock() { return xSemaphoreTakeRecursive(mutex, 0) == pdTRUE; }
+    // FreeRTOS refuses to give a mutex the calling task does not hold.
+    static bool give(Handle mutex) {
+        return xSemaphoreGiveRecursive(mutex) == pdTRUE;
+    }
 
-  // Copy constructor and copy assignment operator are deleted
-  // to prevent copying of ESP32RecursiveMutex objects.
-  ESP32RecursiveMutex(const ESP32RecursiveMutex &) = delete;
-  ESP32RecursiveMutex &operator=(const ESP32RecursiveMutex &) = delete;
+    static void waiting(Handle mutex, uint32_t waitedMs) {
+        const TaskHandle_t holder = xSemaphoreGetMutexHolder(mutex);
+        ESP_LOGE("SM_LOCK", "%s has waited %u ms for the state machine; %.16s holds it",
+                 pcTaskGetName(nullptr), static_cast<unsigned>(waitedMs),
+                 holder != nullptr ? pcTaskGetName(holder) : "no task");
+    }
 
-private:
-  // Handle for the recursive mutex
-  SemaphoreHandle_t mutex;
+    static void givenWithoutHolding(Handle) {
+        ESP_LOGE("SM_LOCK", "%s released the state machine without holding it",
+                 pcTaskGetName(nullptr));
+    }
 };
+
+using ESP32RecursiveMutex = WaitingRecursiveLock<FreeRtosRecursiveMutexPort>;
+
 #endif // SOFTWARE_RECUSIVEMUTEX_H

@@ -183,6 +183,12 @@ These flags are controlled by:
 !!! warning
     The current implementation has a TODO for automatic update checking. Currently, updates are triggered manually and availability must be set via compile flags or external mechanisms.
 
+## Bluetooth Transfers
+
+The RAD BLE library can also take a firmware or filesystem image over Bluetooth (its direct OTA channels). Staging and production builds do not offer them: the direct OTA characteristics are not created, `directOta` and `directFilesystemOta` read `false`, and `ota.begin` answers `ota_unavailable`. A RADR in the field updates only through the flow above. Development builds (track `dev`) keep the channels for bench validation of the library. The decision is in `src/services/directOtaPolicy.h` and covered by the `test_direct_ota_policy` native test.
+
+Asking the RADR over Bluetooth to run its network update (`ota.start` with `transport: "wifi"`) is unchanged: it starts the same update from the dashboard.
+
 ## Key Source Files
 
 | File | Purpose |
@@ -191,6 +197,7 @@ These flags are controlled by:
 | `src/tasks/update.h` | Update task declarations and availability flags |
 | `src/state/machine.h` | State machine definition with update states |
 | `src/state/guards.hpp` | Guard functions for update availability |
+| `src/services/directOtaPolicy.h` | Which builds offer Bluetooth (direct OTA) image transfers |
 | `src/devices/registry.cpp` | Registry initialization from LittleFS |
 | `data/registry.json` | Service UUID to protocol spec mappings |
 | `data/protocols/*.json` | Buttplug.io v4 device specifications |

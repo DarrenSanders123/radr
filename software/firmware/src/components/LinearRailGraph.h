@@ -11,6 +11,7 @@
 #include "DisplayObject.h"
 #include "esp_log.h"
 #include "pins.h"
+#include "rail_graph_logic.h"
 #include "services/buzzer.h"
 #include "services/display.h"
 #include "services/vibrator.h"
@@ -59,26 +60,19 @@ class LinearRailGraph : public DisplayObject {
 
     void draw() override {
         if (xSemaphoreTake(displayMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            // Calculate visualization based on:
-            // - depth determines the right edge position of the bar
-            // - stroke determines how far left from that right edge the bar
-            // extends
+            // The bar is the part of the rail the OSSM strokes over: its right
+            // edge at depth, its left edge stroke back from there, never past
+            // the start of the rail (rail_graph::span).
 
             int borderMargin =
                 3;  // 1px border + 2px for rounded corner protection
             int innerWidth = width - (2 * borderMargin);
 
-            int depthRightEdge = int(innerWidth * (*this->depth) / 100.0f);
-
-            int strokeExtent = int(depthRightEdge * (*this->stroke) / 100.0f);
-
-            // Calculate actual fill coordinates
-            int fillEnd = depthRightEdge;  // Right edge at depth position
-            int fillStart =
-                depthRightEdge -
-                strokeExtent;  // Left edge extends back by stroke amount
-            int actualFillWidth = max(1, strokeExtent);
-            int actualFillStart = max(0, fillStart);  // Relative to inner area
+            const rail_graph::Span fill = rail_graph::span(
+                stroke != nullptr ? *this->stroke : 0.0f,
+                depth != nullptr ? *this->depth : 0.0f, innerWidth);
+            int actualFillWidth = fill.width;
+            int actualFillStart = fill.start;  // Relative to inner area
 
             // For tracking changes, use the fill parameters
             int currentStrokeWidth = actualFillWidth;

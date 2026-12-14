@@ -1,5 +1,8 @@
 #include "displayUtils.h"
 
+#include <esp_log.h>
+
+#include "qrCapacity.h"
 #include "services/display.h"
 
 static const int scrollWidth = 6;
@@ -175,16 +178,28 @@ void wrapText(Adafruit_GFX &gfx, const String &text,
 
 int drawQRCode(Adafruit_GFX &gfx, const String &qrValue,
                const DrawQRCodeProps &props = DrawQRCodeProps()) {
-    // Initialize QR code (Version 7, ECC Low = 1)
     QRCode qrcode;
-    static constexpr uint8_t QR_VERSION = 7;
-    static constexpr uint8_t QR_ECC_LOW = 1;
+    static constexpr uint8_t QR_VERSION = qr_capacity::DRAWN_VERSION;
+    static constexpr uint8_t QR_ECC = qr_capacity::DRAWN_ECC;
+    static_assert(QR_ECC == ECC_MEDIUM, "library and table levels differ");
+
+    // Text too long for the symbol gets no QR code; the page still shows
+    // its text.
+    if (!qr_capacity::fits(qrValue.length(), QR_VERSION, QR_ECC)) {
+        ESP_LOGE("DISPLAY", "QR text (%u bytes) does not fit QR version %u",
+                 static_cast<unsigned>(qrValue.length()),
+                 static_cast<unsigned>(QR_VERSION));
+        return 0;
+    }
 
     // Buffer sized for the selected version
     uint8_t qrcodeData[qrcode_getBufferSize(QR_VERSION)];
 
-    qrcode_initText(&qrcode, qrcodeData, QR_VERSION, QR_ECC_LOW,
-                    qrValue.c_str());
+    if (qrcode_initText(&qrcode, qrcodeData, QR_VERSION, QR_ECC,
+                        qrValue.c_str()) != 0) {
+        ESP_LOGE("DISPLAY", "QR code could not be encoded");
+        return 0;
+    }
 
     // Determine scale to fit within the drawable area, treating props.x as the
     // RIGHT edge and props.y as the TOP edge. Respect maxWidth/maxHeight.

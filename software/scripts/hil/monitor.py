@@ -4,7 +4,27 @@ import json
 import re
 
 PREFIX = 'RAD_HEALTH '
+HAT_PREFIX = 'RAD_HAT '
 FAULT = re.compile(r'Guru Meditation|panic(?:ked)?|abort\(\)|assert failed|watchdog|task_wdt|Brownout detector|Rebooting', re.I)
+
+HAT_FLAGS = ('detected', 'fresh', 'passive', 'guardReady', 'guardArmed',
+             'guardLatched', 'outputDisabled')
+STOP_PATH_UNVERIFIED = 16  # motor_guard::Fault::StopPathUnverified
+
+
+def parse_hat_status(line):
+    if not line.startswith(HAT_PREFIX):
+        return None
+    try:
+        data = json.loads(line[len(HAT_PREFIX):])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or any(type(data.get(key)) is not bool for key in HAT_FLAGS):
+        return None
+    fault = data.get('guardFault')
+    if type(fault) is not int or not 0 <= fault <= 255:
+        return None
+    return {**{key: data[key] for key in HAT_FLAGS}, 'guardFault': fault}
 
 
 class EvidenceError(RuntimeError):
@@ -28,12 +48,18 @@ class Monitor:
         self.heartbeats = 0
         self.disconnects = None
         self.passed = False
+        self.ossm_hat = None
+        # An OSSM run's play phase (ossm_play.PlayBudget). It takes over the
+        # heartbeat checks after the soak and must pass as well.
+        self.play = None
 
     def tick(self, now):
         if self.soak_started is None and now-self.started > self.STARTUP_SECONDS:
             raise EvidenceError('startup deadline exceeded')
         if self.last_heartbeat is not None and now-self.last_heartbeat > self.HEARTBEAT_SECONDS:
             raise EvidenceError('missing application heartbeat')
+        if self.play is not None and self.play.active:
+            self.play.tick(now)
 
     def feed(self, line, now):
         self.tick(now)
@@ -44,6 +70,17 @@ class Monitor:
                 if self.boot_id is not None or marker in self.markers:
                     raise EvidenceError('unexpected reboot')
                 self.markers.add(marker)
+        if self.expected.get('product') == 'ossm' and self.boot_id is not None:
+            hat = parse_hat_status(line)
+            if hat is not None:
+                self.ossm_hat = hat
+                if hat['guardLatched']:
+                    fault = hat['guardFault']
+                    reason = ('StopPathUnverified (16)' if fault == STOP_PATH_UNVERIFIED
+                              else f'fault {fault}')
+                    if hat['detected'] and hat['passive']:
+                        reason += '; HAT is receiving only on the shared RS-485 bus'
+                    raise EvidenceError('OSSM motor safety latch: ' + reason)
         if PREFIX not in line:
             return
         try:
@@ -84,6 +121,14 @@ class Monitor:
             valid_ip = not (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or str(ip) == '255.255.255.255')
         except ipaddress.AddressValueError:
             valid_ip = False
+        if self.play is not None:
+            if self.play.active:
+                # Readiness and the probe pause while a mode runs or a central
+                # is connected; the play phase checks the network instead.
+                self.play.heartbeat(record, valid_ip, now)
+                return
+            if not self.play.passed:
+                self.play.idle_heartbeat(record)
         app_age = record.get('app_age_ms')
         network_age = record.get('network_age_ms')
         ready = (record.get('ready') is True and record.get('wifi') is True
@@ -100,7 +145,11 @@ class Monitor:
             self.passed = True
 
     def result(self, now):
-        return dict(self.expected, status='passed' if self.passed else 'failed',
-                    boot_id=self.boot_id, heartbeats=self.heartbeats,
-                    soak_seconds=0 if self.soak_started is None else now-self.soak_started,
-                    device_soak_ms=0 if self.soak_uptime is None else self.last_uptime-self.soak_uptime)
+        passed = self.passed and (self.play is None or self.play.passed)
+        result = dict(self.expected, status='passed' if passed else 'failed',
+                      boot_id=self.boot_id, heartbeats=self.heartbeats,
+                      soak_seconds=0 if self.soak_started is None else now-self.soak_started,
+                      device_soak_ms=0 if self.soak_uptime is None else self.last_uptime-self.soak_uptime)
+        if self.ossm_hat is not None:
+            result['ossm_hat'] = self.ossm_hat
+        return result

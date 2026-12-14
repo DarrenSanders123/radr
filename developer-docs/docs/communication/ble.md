@@ -152,14 +152,34 @@ If RADR loses connection to a device:
 
 ## Security
 
-RADR uses open BLE connections without pairing or bonding:
+RADR's own connections to toys and to the OSSM use each device's standard Bluetooth link.
 
-- No PIN required
-- No encryption (commands are plaintext)
-- Single connection at a time
+### Pairing an app with RADR
 
-!!! warning
-    BLE communications are not encrypted. Use RADR in private settings where radio interception is not a concern.
+Released firmware is open: a phone or computer uses RADR's RAD BLE service without pairing, the protocol information reports `"security": "open"`, and Settings has no **Bluetooth Pairing** or **Forget Bluetooth** entry. The **Allow Bluetooth control?** prompt below still applies.
+
+Firmware built with `-D RADR_BLE_PAIRING=1` requires pairing, and the rest of this section describes such a build. Only a phone or computer paired with RADR can use its RAD BLE service. Pairing happens on RADR itself:
+
+1. On RADR open the RADR tab, **Settings**, **Bluetooth Pairing**. Pairing stays open for two minutes while the page shows; **Back** closes it. After two minutes press **Pair** to open it again.
+2. In the app, choose RADR. RADR shows a six-digit code; type it on the phone or computer.
+3. RADR shows **Paired**. The phone or computer reconnects later without a code.
+
+- Pairing is possible only while that page is open, and the page opens only from RADR's own button, never over Bluetooth.
+- A connection that is not paired can read only RADR's name, its protocol information and the basic device information (maker, model, firmware and hardware version); every request answers `pairing_required`, and RADR ends a connection that has not paired within a minute. The protocol information reports `"security": "paired"`.
+- Pairing does not replace the **Allow Bluetooth control?** prompt below: a paired app still asks on RADR before it takes control.
+- **Settings**, **Forget Bluetooth** removes every pairing, an OSSM's included. Remove RADR from the Bluetooth settings of the phones and computers too, then pair them again.
+
+### Bluetooth control from an app
+
+RADR also offers the RAD BLE service, so R+D tools can read its state and drive it. Reading needs nothing. Before an app may change anything (press buttons, turn the dials, move between screens, change the connected device's speed, stroke, depth, sensation or pattern, set up or forget Wi-Fi, rename RADR, restart or update RADR), a person allows it on RADR:
+
+- RADR asks **Allow Bluetooth control?** on its screen. Press **Allow** (right button) to approve, or **Deny** (left button). Presses in the prompt's first second are ignored.
+- RADR asks only from its main menu, settings or device list, with the screen awake. During a session or a job it does not ask; open the main menu first.
+- Deny, or 20 seconds without an answer, refuses. No app can ask again for 30 seconds.
+- The approval belongs to the app's control lease. It ends when the app releases the lease, lets it expire or disconnects; the next lease asks again.
+- Until then RADR answers every such request with the error code `consent_required` and a message saying what to do.
+- While an approved app is in control, the Bluetooth icon in the status bar turns yellow.
+- An approved app raises speed, stroke, depth or a dial by at most 10 points per request, and one raise per control goes through every 200 ms; the reply's `value` is what was applied (`limited: true` when it differs from the request). Lowering a value is never held back.
 
 ## Debugging
 

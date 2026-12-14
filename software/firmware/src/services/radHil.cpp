@@ -17,9 +17,12 @@
 #include <esp_partition.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <mbedtls/sha256.h>
 #if defined(RAD_HIL_TLS_PSRAM)
 #include <mbedtls/platform.h>
 #endif
+#include "radHilReport.h"
+#include "utils/psramTask.h"
 #if __has_include("mqtt.h")
 #include "mqtt.h"
 #define RAD_HIL_LOCKBOX_MQTT
@@ -68,6 +71,25 @@ bool internet = false;
 
 unsigned long long uptimeMs() {
     return static_cast<unsigned long long>(esp_timer_get_time() / 1000);
+}
+
+// The bench network is recognised by the SHA-256 of its name
+// (radHilReport.h), so the name is not in the source.
+bool onBenchNetwork() {
+    const String ssid = WiFi.SSID();
+    if (ssid.isEmpty()) return false;
+    uint8_t digest[32] = {};
+    if (mbedtls_sha256(reinterpret_cast<const unsigned char*>(ssid.c_str()),
+                       ssid.length(), digest, 0) != 0)
+        return false;
+    return rad_hil::isBenchSsidDigest(digest);
+}
+
+// The rig needs to know that the station holds a usable address, not which.
+const char* reportedStationAddress() {
+    const IPAddress address = WiFi.localIP();
+    return rad_hil::reportedAddress(rad_hil::usableStationAddress(
+        address[0], address[1], address[2], address[3]));
 }
 
 bool checkInternet() {
@@ -158,7 +180,7 @@ void observeTask(void*) {
             applicationReady ? "true" : "false",
             static_cast<unsigned long>(sampled-lastProgress),
             WiFi.status() == WL_CONNECTED ? "true" : "false",
-            WiFi.SSID() == "IoT_PHB" ? "true" : "false", WiFi.localIP().toString().c_str(),
+            onBenchNetwork() ? "true" : "false", reportedStationAddress(),
             internet ? "true" : "false", static_cast<unsigned long>(sampled-lastNetworkMs),
             static_cast<unsigned long>(disconnects.load(std::memory_order_relaxed)));
         vTaskDelay(pdMS_TO_TICKS(5000));
@@ -200,7 +222,8 @@ void radHilStart() {
     WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) {
         disconnects.fetch_add(1, std::memory_order_relaxed);
     }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-    if (xTaskCreate(observeTask, "radHil", 10240, nullptr, 1, nullptr) != pdPASS) {
+    if (createInternalTask(observeTask, "radHil", 10240, nullptr, 1, nullptr,
+                           tskNO_AFFINITY) != pdPASS) {
         emitHealth( "RAD_HEALTH observer task creation failed\n");
     }
 }

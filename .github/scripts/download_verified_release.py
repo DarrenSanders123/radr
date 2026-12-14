@@ -109,8 +109,9 @@ def download_release(release_id: str, track: str, device: str, output: Path) -> 
     token = os.environ.get("FIRMWARE_PUBLISH_TOKEN", "").strip()
     if not token:
         raise RuntimeError("FIRMWARE_PUBLISH_TOKEN is required")
-    base = os.environ.get("FIRMWARE_CONTROL_PLANE_BASE_URL", CONTROL_PLANE).rstrip("/")
-    status = json.loads(fetch(f"{base}/api/internal/firmware/v1/releases/{release_id}?track={track}", token))
+    # The publish token goes only to the fixed dashboard host, never to one
+    # taken from the job environment.
+    status = json.loads(fetch(f"{CONTROL_PLANE}/api/internal/firmware/v1/releases/{release_id}?track={track}", token))
     if status.get("track") != track or status.get("deviceType") != device:
         raise RuntimeError("release track or device family does not match")
     allowed = {"active"} if track == "staging" else {"ready", "active"}

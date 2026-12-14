@@ -19,6 +19,10 @@ extern int tabBarHeight;   // 0 when no tabs, ~28 when tabs shown
 
 extern TaskHandle_t menuTaskHandle;
 
+// Points activeMenu at the connected OSSM's menu: with Warm Up Mode when the
+// OSSM has an OSSM HAT.
+void selectOssmMenu();
+
 void drawMenu();
 void stopMenuTask();
 void drawMenuWithTabs();
